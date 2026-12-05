@@ -1,0 +1,5 @@
+dist/
+test/shots/
+test/perf_last.json
+test/perf_baseline.json
+__pycache__/
