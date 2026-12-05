@@ -372,6 +372,7 @@ pub enum Icon {
     Fullscreen,
     Panic,
     Roll,
+    Midi,
 }
 
 /// Draws an icon from the web version's 24×24 SVGs into `rect`.
@@ -484,6 +485,15 @@ pub fn icon(p: &Painter, ic: Icon, rect: Rect, col: Color32) {
             poly(&[(20.0, 9.0), (20.0, 4.0), (15.0, 4.0)], 2.0, false);
             poly(&[(4.0, 15.0), (4.0, 20.0), (9.0, 20.0)], 2.0, false);
             poly(&[(20.0, 15.0), (20.0, 20.0), (15.0, 20.0)], 2.0, false);
+        }
+        Icon::Midi => {
+            // a five-pin DIN socket
+            p.circle_stroke(pt(12.0, 12.0), 9.0 * s, st(1.8));
+            for a in [180.0f32, 225.0, 270.0, 315.0, 0.0] {
+                let r = a.to_radians();
+                p.circle_filled(pt(12.0 + 5.0 * r.cos(), 13.0 + 5.0 * r.sin()), 1.4 * s, col);
+            }
+            p.rect_filled(Rect::from_min_max(pt(10.5, 19.0), pt(13.5, 21.5)), 0.0, col);
         }
         Icon::Roll => {
             p.rect_stroke(Rect::from_min_max(pt(3.0, 4.0), pt(21.0, 20.0)), 2.0 * s, st(1.6), StrokeKind::Middle);

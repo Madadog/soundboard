@@ -7,7 +7,9 @@ use synth::{engine, presets};
 
 mod app;
 mod audio;
+mod files;
 mod keyboard;
+mod midi;
 mod panel;
 mod platform;
 mod roll;

@@ -185,6 +185,9 @@ pub struct RollState {
     seq_last: f64,
     pv_id: NoteId,
     pv_until: f64,
+    /// When the current preview started, and how long a tap on that note rings (seconds).
+    pv_t0: f64,
+    pv_ring: f64,
     rptr: HashMap<PtrId, Pos2>,
     rg: Option<Gesture>,
     tips_shown: HashSet<&'static str>,
@@ -197,6 +200,10 @@ pub enum LaneBtn {
     Lane(Lane),
     Range,
     Reset,
+    /// Fold the lane away (at the bar's left end, over the keys).
+    Fold,
+    /// The folded lane: the corner button that opens it.
+    Unfold,
 }
 
 impl Default for RollState {
@@ -235,6 +242,8 @@ impl Default for RollState {
             seq_last: 0.0,
             pv_id: 0,
             pv_until: 0.0,
+            pv_t0: 0.0,
+            pv_ring: 0.0,
             rptr: HashMap::new(),
             rg: None,
             tips_shown: ["draw", "lane-vel"].into_iter().collect(),
@@ -355,6 +364,7 @@ enum Tb {
     Quant,
     Del,
     New,
+    Midi,
     Keys,
     Panel,
     Close,
@@ -422,7 +432,9 @@ impl App {
         r.keys_w = if r.w < 520.0 { 40.0 } else { 48.0 };
         r.lane_b = r.h;
         r.lane_t = if open { r.h - (r.h * 0.22).round().clamp(56.0, 150.0) } else { r.h };
-        r.grid_b = r.lane_t - r.bar_h;
+        // Folded away, the lane and its bar give their room to the grid; a small button in the
+        // bottom-left corner, over the keys, brings them back.
+        r.grid_b = if open { r.lane_t - r.bar_h } else { r.h };
         r.grid_t = r.ruler_h;
     }
     fn clamp_view(&mut self) {
@@ -590,6 +602,23 @@ impl App {
             });
         }
         self.roll.pv_until = now() + secs;
+        self.roll.pv_t0 = now();
+    }
+    /// Audition a note while it is being placed or moved: it sounds until the finger lifts, and a
+    /// quick tap still rings for the note's length (within limits).
+    fn audition(&mut self, p: i32, v: f64, beats: f64) {
+        self.preview_note(p, v, f64::INFINITY);
+        self.roll.pv_ring = (beats * 60.0 / self.song.bpm.max(1) as f64).clamp(0.2, 0.8);
+    }
+    /// The finger lifted: let the audition finish ringing, then stop.
+    fn release_audition(&mut self) {
+        if self.roll.pv_id != 0 && self.roll.pv_until.is_infinite() {
+            let t = now();
+            self.roll.pv_until = (self.roll.pv_t0 + self.roll.pv_ring).max(t);
+            if self.roll.pv_until <= t {
+                self.stop_preview();
+            }
+        }
     }
     fn stop_preview(&mut self) {
         if self.roll.pv_id != 0 {
@@ -850,6 +879,8 @@ impl App {
                                 rg.p0 = self.p_at(p.y).round() as i32;
                                 rg.ns0 = n.s;
                                 rg.last_p = n.p;
+                                let (pp, v, d) = (n.p, n.v, n.d);
+                                self.audition(pp, v, d);
                             }
                         }
                         (Tool::Draw, None) => {
@@ -868,7 +899,7 @@ impl App {
                             rg.before = Some(before);
                             rg.prev_sel = Some(self.roll.sel.clone());
                             self.roll.sel = [n.id].into_iter().collect();
-                            self.preview_note(n.p, n.v, 0.26);
+                            self.audition(n.p, n.v, n.d);
                             self.song.notes.push(n);
                             self.song_changed(true);
                         }
@@ -957,8 +988,8 @@ impl App {
                 }
                 if pitch != n.p {
                     n.p = pitch;
-                    let v = n.v;
-                    self.preview_note(pitch, v, 0.26);
+                    let (v, d) = (n.v, n.d);
+                    self.audition(pitch, v, d);
                 }
                 self.song_changed(true);
             }
@@ -989,8 +1020,8 @@ impl App {
                 if let Some(n) = self.note(rg.n) {
                     if n.p != rg.last_p {
                         rg.last_p = n.p;
-                        let (pp, v) = (n.p, n.v);
-                        self.preview_note(pp, v, 0.26);
+                        let (pp, v, d) = (n.p, n.v, n.d);
+                        self.audition(pp, v, d);
                     }
                 }
                 self.song_changed(true);
@@ -1045,6 +1076,8 @@ impl App {
     }
     fn gesture_end(&mut self, mut rg: Gesture, p: Pos2) {
         let tapped = !rg.moved;
+        // A tap on a note with the Draw tool removes it: no point letting it ring.
+        let removed = tapped && matches!(rg.kind, GKind::Move | GKind::Resize) && self.roll_ui.tool == Tool::Draw;
         match rg.kind {
             GKind::Pan => {
                 if tapped {
@@ -1115,7 +1148,11 @@ impl App {
             GKind::Lane => self.commit_undo(rg.before.take()),
             _ => {}
         }
-        self.stop_preview();
+        if matches!(rg.kind, GKind::Draw | GKind::Move | GKind::Resize) && !removed {
+            self.release_audition();
+        } else {
+            self.stop_preview();
+        }
         self.send_seq_now();
     }
     fn start_pinch(&mut self) {
@@ -1278,7 +1315,7 @@ impl App {
         if let Some(d) = self.roll.rg.as_ref().and_then(|g| g.deadline) {
             put(d);
         }
-        if self.roll.pv_id != 0 {
+        if self.roll.pv_id != 0 && self.roll.pv_until.is_finite() {
             put(self.roll.pv_until);
         }
         if let Some(d) = self.roll.seq_due {
@@ -1617,7 +1654,7 @@ impl App {
             vec![Tb::Play, Tb::Rec, Tb::Metro],
             vec![Tb::Bpm, Tb::Bars, Tb::Snap],
             vec![Tb::Draw, Tb::Select, Tb::Bend],
-            vec![Tb::Undo, Tb::Redo, Tb::Quant, Tb::Del, Tb::New],
+            vec![Tb::Undo, Tb::Redo, Tb::Quant, Tb::Del, Tb::New, Tb::Midi],
             vec![Tb::Keys],
             vec![Tb::Panel, Tb::Close],
         ]
@@ -1628,15 +1665,15 @@ impl App {
     fn toolbar(&mut self, ui: &mut Ui, rect: Rect, short_screen: bool) -> f32 {
         let w = rect.width();
         let groups = self.tb_items();
-        let wide = w >= 800.0;
+        let wide = w >= 860.0;
         let one_row = wide || short_screen;
         let (pad, bh, gap_in, gap_out) = if wide { (6.0, 38.0, 4.0, 8.0) } else { (5.0, 36.0, 3.0, 6.0) };
         let bw: f32 = if wide {
             38.0
         } else if short_screen {
-            ((w - 250.0) / 14.0).clamp(24.0, 38.0)
+            ((w - 250.0) / 15.0).clamp(24.0, 38.0)
         } else {
-            ((w - 44.0) / 9.0).clamp(26.0, 38.0)
+            ((w - 44.0) / 10.0).clamp(26.0, 38.0)
         };
         let num_w: f32 = if wide {
             54.0
@@ -1734,6 +1771,7 @@ impl App {
             Tb::Quant => "Quantize: snap the selected notes (or every note) to the grid",
             Tb::Del => "Delete selected notes",
             Tb::New => "New pattern (undo brings the old one back)",
+            Tb::Midi => "Export or import a MIDI file",
             Tb::Keys => "Show the keyboard below the roll",
             Tb::Panel => "Sound, mod, arpeggiator and keyboard controls",
             Tb::Close => "Close the piano roll",
@@ -1795,6 +1833,7 @@ impl App {
                 Tb::Redo => Some(Icon::Redo),
                 Tb::Del => Some(Icon::Trash),
                 Tb::New => Some(Icon::New),
+                Tb::Midi => Some(Icon::Midi),
                 Tb::Keys => Some(Icon::Keys),
                 Tb::Panel => Some(Icon::Sliders),
                 Tb::Close => Some(Icon::Close),
@@ -1841,6 +1880,10 @@ impl App {
                     self.set_tempo(self.song.bpm as f64 - 1.0);
                 }
             }
+            return;
+        }
+        if b == Tb::Midi {
+            self.midi_menu(&resp);
             return;
         }
         if !resp.clicked() || !enabled {
@@ -1908,8 +1951,80 @@ impl App {
             }
             Tb::Panel => self.panel_open = !self.panel_open,
             Tb::Close => self.set_view(View::Keys),
-            Tb::Bpm => {}
+            Tb::Bpm | Tb::Midi => {}
         }
+    }
+
+    fn midi_menu(&mut self, resp: &egui::Response) {
+        let pal = self.pal;
+        let mut pick = None;
+        if resp.clicked() {
+            // The menu is sized on its first frame and shown on the next: make sure that comes.
+            resp.ctx.request_repaint();
+        }
+        egui::Popup::menu(resp)
+            .gap(6.0)
+            .width(260.0)
+            .frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line)).corner_radius(10.0).inner_margin(8.0))
+            .show(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let items = [
+                    ("Export MIDI file", "The pattern and tempo. Each note gets its own channel (MPE), keeping its bend and slide."),
+                    ("Import MIDI file", "Replaces the pattern (undo brings it back). Bends and the mod wheel or CC 74 become each note’s curves."),
+                ];
+                if let Some(i) = widgets::option_list(ui, &pal, &items, usize::MAX) {
+                    pick = Some(i);
+                    ui.close();
+                }
+            });
+        match pick {
+            Some(0) => self.export_midi(),
+            Some(1) => crate::files::open("MIDI file", &["mid", "midi"], &resp.ctx),
+            _ => {}
+        }
+    }
+
+    fn export_midi(&mut self) {
+        let bytes = crate::midi::export(&self.song);
+        match crate::files::save("pattern.mid", "MIDI file", &["mid", "midi"], &bytes) {
+            Ok(Some(name)) => self.toast(&format!("Saved {name}")),
+            Ok(None) => {}
+            Err(e) => self.toast(&e),
+        }
+    }
+
+    /// Replace the pattern with a MIDI file's notes, tempo and length.
+    pub fn import_midi(&mut self, name: &str, bytes: &[u8]) {
+        let im = match crate::midi::import(bytes) {
+            Ok(im) => im,
+            Err(e) => {
+                self.toast(&format!("{name}: {e}"));
+                return;
+            }
+        };
+        let before = self.notes_json();
+        if self.roll.playing {
+            self.stop_transport();
+        }
+        let n = im.notes.len();
+        self.song.notes = im.notes;
+        self.song.bars = im.bars;
+        self.roll.sel.clear();
+        self.roll.from = 0.0;
+        if let Some(bpm) = im.bpm {
+            self.set_tempo(bpm);
+        }
+        self.song_changed(true);
+        self.commit_undo(Some(before));
+        self.send_seq_now();
+        self.clamp_view();
+        self.fit_time();
+        self.fit_pitch();
+        self.toast(&if im.dropped > 0 {
+            format!("Imported {n} notes from {name}; {} past 16 bars were left out", im.dropped)
+        } else {
+            format!("Imported {n} notes from {name}")
+        });
     }
 
     /// Where the lane bar's buttons go this frame (screen coordinates).
@@ -1921,13 +2036,21 @@ impl App {
         let mut out = Vec::new();
         let font = theme::ui(11.0);
         let wid = |t: &str| widgets::caps_width(ui, t, font.clone(), 0.08) + if narrow { 16.0 } else { 20.0 };
+        if !open {
+            let s = (r.keys_w - 8.0).min(36.0);
+            let rr = Rect::from_min_size(pos2(r.cv.left() + (r.keys_w - s) / 2.0, r.cv.top() + r.h - s - 6.0), vec2(s, s));
+            self.roll.lane_bar = vec![(rr, LaneBtn::Unfold)];
+            return;
+        }
+        let s = (r.keys_w - 12.0).min(28.0);
+        out.push((Rect::from_min_size(pos2(r.cv.left() + (r.keys_w - s) / 2.0, y), vec2(s, 28.0)), LaneBtn::Fold));
         let mut x = r.cv.left() + r.keys_w + 6.0;
         for (lane, l, s) in [(Lane::Vel, "Velocity", "Vel"), (Lane::Bend, "Bend", "Bend"), (Lane::Mod, "Mod", "Mod")] {
             let w = wid(if narrow { s } else { l });
             out.push((Rect::from_min_size(pos2(x, y), vec2(w, 28.0)), LaneBtn::Lane(lane)));
             x += w + 4.0;
         }
-        if open {
+        {
             let mut xr = r.cv.right() - 6.0;
             let reset = self.reset_label(narrow);
             let w = wid(reset);
@@ -1961,6 +2084,36 @@ impl App {
             let on = matches!(b, LaneBtn::Lane(l) if open && l == self.roll_ui.lane);
             let p = ui.painter();
             let rr = if resp.is_pointer_button_down_on() { r.translate(vec2(0.0, 1.0)) } else { r };
+            if matches!(b, LaneBtn::Fold | LaneBtn::Unfold) {
+                let up = b == LaneBtn::Unfold;
+                if up {
+                    p.rect_filled(rr.translate(vec2(0.0, 1.0)), 7.0, alpha(Color32::BLACK, 0.18));
+                }
+                p.rect_filled(rr, 7.0, pal.panel2);
+                // A lollipop (the lane's velocity stalks) with a chevron saying which way it goes.
+                let c = rr.center();
+                let k = rr.height() / 28.0;
+                let ink = pal.ink2;
+                let st = Stroke::new(1.6 * k, ink);
+                let (stem_top, chev_y, dir) = if up { (c.y - 1.0 * k, c.y - 7.5 * k, -1.0) } else { (c.y - 6.0 * k, c.y + 7.0 * k, 1.0) };
+                let sx = c.x - 4.0 * k;
+                p.line_segment([pos2(sx, stem_top), pos2(sx, c.y + if up { 9.0 } else { 3.0 } * k)], st);
+                p.circle_filled(pos2(sx, stem_top), 2.6 * k, ink);
+                let cx = c.x + 5.0 * k;
+                let cy = if up { c.y + 3.0 * k } else { chev_y - 6.0 * k };
+                p.add(Shape::line(
+                    vec![pos2(cx - 3.5 * k, cy - 2.0 * k * dir), pos2(cx, cy + 2.0 * k * dir), pos2(cx + 3.5 * k, cy - 2.0 * k * dir)],
+                    st,
+                ));
+                let resp = resp.on_hover_text(if up { "Show the velocity, bend and mod lane" } else { "Fold the lane away" });
+                if resp.clicked() {
+                    self.roll_ui.lane_open = Some(up);
+                    self.roll_geom();
+                    self.clamp_view();
+                    self.save_soon();
+                }
+                continue;
+            }
             p.rect_filled(rr, 6.0, if on { pal.ink } else { pal.panel2 });
             let text = match b {
                 LaneBtn::Lane(Lane::Vel) => if narrow { "Vel" } else { "Velocity" }.to_string(),
@@ -1968,6 +2121,7 @@ impl App {
                 LaneBtn::Lane(Lane::Mod) => "Mod".into(),
                 LaneBtn::Range => format!("±{} st", self.roll_ui.range),
                 LaneBtn::Reset => self.reset_label(narrow).into(),
+                LaneBtn::Fold | LaneBtn::Unfold => String::new(),
             };
             caps(p, rr.center(), Align2::CENTER_CENTER, &text, theme::ui(11.0), if on { pal.panel } else { pal.ink2 }, 0.08);
             let resp = if on { resp.on_hover_text("Tap again to fold the lane away") } else { resp };
@@ -1994,6 +2148,7 @@ impl App {
                         self.save_soon();
                     }
                     LaneBtn::Reset => self.reset_lane(),
+                    LaneBtn::Fold | LaneBtn::Unfold => {}
                 }
             }
         }

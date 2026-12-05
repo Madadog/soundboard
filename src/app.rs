@@ -440,6 +440,14 @@ impl App {
             }
         }
 
+        // a file the user picked to open (MIDI import)
+        if let Some(r) = crate::files::take_opened() {
+            match r {
+                Ok((name, bytes)) => self.import_midi(&name, &bytes),
+                Err(e) => self.toast(&e),
+            }
+        }
+
         // layout
         let screen = ui.max_rect();
         let compact = screen.height() <= 520.0;

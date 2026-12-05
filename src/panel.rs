@@ -169,6 +169,10 @@ impl App {
             Stroke::new(1.8, pal.ink2),
         ));
         let mut pick = None;
+        if resp.clicked() {
+            // The menu is sized on its first frame and shown on the next: make sure that comes.
+            ui.ctx().request_repaint();
+        }
         egui::Popup::menu(&resp)
             .gap(6.0)
             .width(250.0)
