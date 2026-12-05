@@ -2964,6 +2964,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "synth"
+version = "0.2.0"
+
+[[package]]
+name = "synth-worklet"
+version = "0.2.0"
+dependencies = [
+ "synth",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3124,6 +3135,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "synth",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

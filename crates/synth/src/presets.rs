@@ -12,7 +12,6 @@ macro_rules! params {
             pub fn key(self) -> &'static str {
                 match self { $(P::$var => $key),* }
             }
-            #[cfg(test)]
             pub fn from_key(k: &str) -> Option<P> {
                 match k { $($key => Some(P::$var),)* _ => None }
             }

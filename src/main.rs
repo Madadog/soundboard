@@ -3,13 +3,13 @@
 
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+use synth::{engine, presets};
+
 mod app;
 mod audio;
-mod engine;
 mod keyboard;
 mod panel;
 mod platform;
-mod presets;
 mod roll;
 mod state;
 mod theme;

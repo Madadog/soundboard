@@ -371,7 +371,7 @@ impl App {
                 format!(
                     "{:.1} kHz · {}{}",
                     a.sample_rate / 1000.0,
-                    a.kind,
+                    a.kind(),
                     if st == "running" {
                         String::new()
                     } else if st == "suspended" && a.idle {

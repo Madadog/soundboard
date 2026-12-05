@@ -1,10 +1,12 @@
-//! Audio output. The engine runs on the audio callback (a cpal stream on desktop, a
-//! ScriptProcessorNode on the web) and talks to the UI over channels: messages go in batched
-//! once per UI frame, events come back and are drained each frame.
+//! Audio output. On desktop the engine runs in a cpal stream's callback; on the web it runs in
+//! an AudioWorklet (its own wasm module, `crates/worklet`, fed message batches as bytes), or,
+//! where that is missing, in a ScriptProcessorNode on the page's thread. Messages from the UI go
+//! over in one batch per frame; events come back and are drained each frame.
 
-use crate::engine::{Engine, Ev, Msg};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use synth::engine::{Ev, Msg};
+use synth::host::Host;
 
 pub const SCOPE_LEN: usize = 2048;
 
@@ -34,44 +36,30 @@ impl Scope {
     }
 }
 
-/// What runs inside the audio callback.
+/// The engine running in this process's own audio callback.
 struct Render {
-    eng: Engine,
+    host: Host,
     rx: Receiver<Vec<Msg>>,
     tx: Sender<Ev>,
     scope: Arc<Mutex<Scope>>,
     l: Vec<f32>,
     r: Vec<f32>,
-    frames: usize,
-    last_count: usize,
     repaint: egui::Context,
 }
 impl Render {
     fn process(&mut self, n: usize) {
         while let Ok(batch) = self.rx.try_recv() {
             for m in batch {
-                self.eng.handle(m);
+                self.host.handle(m);
             }
         }
         if self.l.len() < n {
             self.l.resize(n, 0.0);
             self.r.resize(n, 0.0);
         }
-        self.eng.render(&mut self.l[..n], &mut self.r[..n]);
-        let mut wake = false;
-        for ev in self.eng.events.drain(..) {
-            wake |= !matches!(ev, Ev::Pos(_));
+        let wake = self.host.render(&mut self.l[..n], &mut self.r[..n]);
+        for ev in self.host.eng.events.drain(..) {
             let _ = self.tx.send(ev);
-        }
-        self.frames += n;
-        if self.frames >= 24 * 128 {
-            self.frames = 0;
-            let c = self.eng.active_count();
-            if c != self.last_count {
-                self.last_count = c;
-                let _ = self.tx.send(Ev::Voices(c));
-                wake = true;
-            }
         }
         if wake {
             // The UI shows notes the engine starts by itself (arpeggiator, sequencer).
@@ -83,39 +71,67 @@ impl Render {
     }
 }
 
-pub struct Audio {
+/// The UI side of a [`Render`].
+struct Local {
     tx: Sender<Vec<Msg>>,
     rx: Receiver<Ev>,
-    queue: Vec<Msg>,
-    pub scope: Arc<Mutex<Scope>>,
-    pub sample_rate: f64,
-    pub kind: &'static str,
-    pub voices: usize,
-    pub idle: bool,
-    backend: backend::Backend,
+    scope: Arc<Mutex<Scope>>,
+}
+impl Local {
+    fn send(&self, batch: Vec<Msg>) {
+        let _ = self.tx.send(batch);
+    }
+    fn poll(&self, out: &mut Vec<Ev>) {
+        while let Ok(e) = self.rx.try_recv() {
+            out.push(e);
+        }
+    }
+    fn scope_copy(&self, out: &mut [f32; SCOPE_LEN]) {
+        if let Ok(s) = self.scope.lock() {
+            s.copy_to(out);
+        }
+    }
 }
 
-fn parts(sr: f64, repaint: egui::Context) -> (Render, Sender<Vec<Msg>>, Receiver<Ev>, Arc<Mutex<Scope>>) {
+fn local(sr: f64, repaint: egui::Context) -> (Render, Local) {
     let (tx_m, rx_m) = channel();
     let (tx_e, rx_e) = channel();
     let scope = Arc::new(Mutex::new(Scope::new()));
     let r = Render {
-        eng: Engine::new(sr, 16),
+        host: Host::new(sr),
         rx: rx_m,
         tx: tx_e,
         scope: scope.clone(),
         l: vec![0.0; 4096],
         r: vec![0.0; 4096],
-        frames: 0,
-        last_count: 0,
         repaint,
     };
-    (r, tx_m, rx_e, scope)
+    (r, Local { tx: tx_m, rx: rx_e, scope })
+}
+
+pub struct Audio {
+    queue: Vec<Msg>,
+    pub sample_rate: f64,
+    pub voices: usize,
+    pub idle: bool,
+    backend: backend::Backend,
 }
 
 impl Audio {
     pub fn start(repaint: egui::Context) -> Result<Audio, String> {
-        backend::start(repaint)
+        let (backend, sample_rate) = backend::start(repaint)?;
+        Ok(Audio {
+            queue: Vec::new(),
+            sample_rate,
+            voices: 0,
+            idle: false,
+            backend,
+        })
+    }
+
+    /// What is making the sound: "cpal", "worklet", "script node", ...
+    pub fn kind(&self) -> &'static str {
+        self.backend.kind()
     }
 
     /// Queue a message; everything queued in one frame goes over as one batch, and repeated
@@ -142,25 +158,23 @@ impl Audio {
     pub fn flush(&mut self) {
         if !self.queue.is_empty() {
             let q = std::mem::take(&mut self.queue);
-            let _ = self.tx.send(q);
+            self.backend.send(q);
         }
     }
 
     pub fn poll(&mut self) -> Vec<Ev> {
         let mut out = Vec::new();
-        while let Ok(e) = self.rx.try_recv() {
+        self.backend.poll(&mut out);
+        for e in &out {
             if let Ev::Voices(n) = e {
-                self.voices = n;
+                self.voices = *n;
             }
-            out.push(e);
         }
         out
     }
 
     pub fn scope_copy(&self, out: &mut [f32; SCOPE_LEN]) {
-        if let Ok(s) = self.scope.lock() {
-            s.copy_to(out);
-        }
+        self.backend.scope_copy(out);
     }
 
     /// Seconds between the engine rendering a sample and it being heard.
@@ -199,9 +213,22 @@ mod backend {
         stream: cpal::Stream,
         latency: Arc<AtomicU64>,
         playing: Arc<AtomicBool>,
+        local: Local,
     }
 
     impl Backend {
+        pub fn kind(&self) -> &'static str {
+            "cpal"
+        }
+        pub fn send(&mut self, batch: Vec<Msg>) {
+            self.local.send(batch);
+        }
+        pub fn poll(&mut self, out: &mut Vec<Ev>) {
+            self.local.poll(out);
+        }
+        pub fn scope_copy(&self, out: &mut [f32; SCOPE_LEN]) {
+            self.local.scope_copy(out);
+        }
         pub fn latency(&self, _sr: f64) -> f64 {
             f64::from_bits(self.latency.load(Ordering::Relaxed))
         }
@@ -260,13 +287,13 @@ mod backend {
         )
     }
 
-    pub fn start(repaint: egui::Context) -> Result<Audio, String> {
+    pub fn start(repaint: egui::Context) -> Result<(Backend, f64), String> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("No audio output device was found.")?;
         let supported = device.default_output_config().map_err(|e| format!("The audio device has no usable output: {e}"))?;
         let sr = supported.sample_rate().0 as f64;
         let config: cpal::StreamConfig = supported.config();
-        let (render, tx, rx, scope) = parts(sr, repaint);
+        let (render, local) = super::local(sr, repaint);
         let latency = Arc::new(AtomicU64::new(0f64.to_bits()));
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, &config, render, latency.clone()),
@@ -278,97 +305,18 @@ mod backend {
         }
         .map_err(|e| format!("Audio could not start: {e}"))?;
         stream.play().map_err(|e| format!("Audio could not start: {e}"))?;
-        Ok(Audio {
-            tx,
-            rx,
-            queue: Vec::new(),
-            scope,
-            sample_rate: sr,
-            kind: "cpal",
-            voices: 0,
-            idle: false,
-            backend: Backend {
+        Ok((
+            Backend {
                 stream,
                 latency,
                 playing: Arc::new(AtomicBool::new(true)),
+                local,
             },
-        })
+            sr,
+        ))
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-mod backend {
-    use super::*;
-    use crate::platform;
-    use wasm_bindgen::prelude::*;
-    use wasm_bindgen::JsCast;
-    use web_sys::{AudioContext, AudioProcessingEvent, ScriptProcessorNode};
-
-    const BUF: u32 = 1024;
-
-    pub struct Backend {
-        ctx: AudioContext,
-        _node: ScriptProcessorNode,
-        _cb: Closure<dyn FnMut(AudioProcessingEvent)>,
-    }
-
-    impl Backend {
-        pub fn latency(&self, sr: f64) -> f64 {
-            let get = |k: &str| js_sys::Reflect::get(&self.ctx, &JsValue::from_str(k)).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            get("outputLatency") + get("baseLatency") + BUF as f64 / sr
-        }
-        pub fn running(&self) -> bool {
-            self.ctx.state() == web_sys::AudioContextState::Running
-        }
-        pub fn state(&self) -> String {
-            match self.ctx.state() {
-                web_sys::AudioContextState::Running => "running",
-                web_sys::AudioContextState::Suspended => "suspended",
-                web_sys::AudioContextState::Closed => "closed",
-                _ => "…",
-            }
-            .into()
-        }
-        pub fn suspend(&mut self) {
-            let _ = self.ctx.suspend();
-        }
-        pub fn resume(&mut self) {
-            if !self.running() {
-                let _ = self.ctx.resume();
-            }
-        }
-    }
-
-    pub fn start(repaint: egui::Context) -> Result<Audio, String> {
-        let ctx = platform::audio_context().ok_or("This browser has no Web Audio support, so the synth cannot make sound here.")?;
-        let sr = ctx.sample_rate() as f64;
-        let (mut render, tx, rx, scope) = parts(sr, repaint);
-        let node = ctx
-            .create_script_processor_with_buffer_size_and_number_of_input_channels_and_number_of_output_channels(BUF, 0, 2)
-            .map_err(|_| "Audio could not start in this browser.".to_string())?;
-        let cb = Closure::<dyn FnMut(AudioProcessingEvent)>::new(move |ev: AudioProcessingEvent| {
-            let Ok(ob) = ev.output_buffer() else { return };
-            let n = ob.length() as usize;
-            render.process(n);
-            let _ = ob.copy_to_channel(&render.l[..n], 0);
-            if ob.number_of_channels() > 1 {
-                let _ = ob.copy_to_channel(&render.r[..n], 1);
-            }
-        });
-        node.set_onaudioprocess(Some(cb.as_ref().unchecked_ref()));
-        node.connect_with_audio_node(&ctx.destination())
-            .map_err(|_| "Audio could not start in this browser.".to_string())?;
-        let _ = ctx.resume();
-        Ok(Audio {
-            tx,
-            rx,
-            queue: Vec::new(),
-            scope,
-            sample_rate: sr,
-            kind: "script node",
-            voices: 0,
-            idle: false,
-            backend: Backend { ctx, _node: node, _cb: cb },
-        })
-    }
-}
+#[path = "audio_web.rs"]
+mod backend;

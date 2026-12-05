@@ -1,0 +1,8 @@
+[package]
+name = "synth"
+version = "0.2.0"
+edition = "2021"
+description = "The Two-Op FM Keys sound engine: FM and wavetable voices, arpeggiator, sequencer, effects."
+license = "GPL-3.0-or-later"
+
+[dependencies]

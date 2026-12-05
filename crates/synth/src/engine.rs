@@ -52,7 +52,6 @@ impl Default for ArpParams {
 #[derive(Clone, Debug)]
 pub enum Msg {
     /// Set some or all parameters.
-    #[allow(dead_code)]
     Params(Vec<(P, f64)>),
     /// Replace the whole patch.
     Patch(Patch),

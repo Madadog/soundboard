@@ -1,0 +1,12 @@
+[package]
+name = "synth-worklet"
+version = "0.2.0"
+edition = "2021"
+description = "The sound engine built as a plain wasm module for the web version's AudioWorklet."
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+synth = { path = "../synth" }
