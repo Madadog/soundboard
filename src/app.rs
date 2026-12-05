@@ -35,6 +35,8 @@ pub struct App {
 
     pub audio: Option<Audio>,
     audio_err: Option<String>,
+    /// Desktop audio starts by itself on the first frame; the start card only shows if it fails.
+    tried_audio: bool,
 
     pub layout: Layout,
     pub layout_id: u64,
@@ -93,6 +95,7 @@ impl App {
             tab: s.tab,
             audio: None,
             audio_err: None,
+            tried_audio: false,
             layout,
             layout_id: 1,
             bed: Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)),
@@ -477,6 +480,11 @@ impl App {
 
         // what sits over the keyboard and the roll takes its own input
         self.hit_ui.clear();
+        // Browsers only allow sound after a press, so the web version waits for the start card.
+        if cfg!(not(target_arch = "wasm32")) && !self.tried_audio {
+            self.tried_audio = true;
+            self.start_audio(&ctx);
+        }
         let gate = self.audio.is_none();
         let fabs = !gate && !self.panel_open && self.roll.view == View::Keys;
         let fab_rects = [

@@ -50,10 +50,13 @@ cargo install wasm-bindgen-cli --version 0.2.130   # the wasm-bindgen version in
 python3 -m http.server -d dist 8080                # then open http://localhost:8080/
 ```
 
-`dist/` is a static site: `index.html`, the wasm module and its JavaScript glue. If
-[binaryen](https://github.com/WebAssembly/binaryen)'s `wasm-opt` is installed, the script also
-shrinks the module. Browsers only allow audio after a press, so the page opens on a
-"Start audio" card. Settings and the pattern are saved in the browser's local storage, under
+`dist/` is a static site: `index.html`, the wasm module and its JavaScript glue. Browsers only
+allow audio after a press, so the page opens on a "Start audio" card; the desktop app starts
+its audio straight away.
+
+The published version is at <https://madadog.github.io/soundboard/>. Every push to `main`
+rebuilds it: `.github/workflows/pages.yml` runs the build script and pushes `dist/` to the
+`gh-pages` branch, which GitHub Pages serves. Settings and the pattern are saved in the browser's local storage, under
 the same key and format as the earlier JavaScript version, so its saved work carries over.
 
 ## Source
