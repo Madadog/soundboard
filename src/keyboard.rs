@@ -891,11 +891,11 @@ impl App {
     /* ---------------- glow ---------------- */
     fn env_level(&self, v: &Vis, now: f64) -> f64 {
         let s = &self.synth;
-        use crate::presets::P;
-        let a = s[P::CA].max(0.0005);
-        let d = s[P::CD].max(0.001);
-        let sus = s[P::CS];
-        let r = s[P::CR].max(0.001);
+        let [ka, kd, ks, kr] = crate::presets::amp_env(s);
+        let a = s[ka].max(0.0005);
+        let d = s[kd].max(0.001);
+        let sus = s[ks];
+        let r = s[kr].max(0.001);
         let at = |t: f64| if t < a { t / a } else { sus + (1.0 - sus) * ((-6.9078 * (t - a)) / d).exp() };
         let t = now - v.t_on;
         match v.t_off {
@@ -964,9 +964,9 @@ impl App {
 
     /// Whether some glow is still changing (so another frame is needed).
     pub fn glow_animating(&self, now: f64) -> bool {
-        use crate::presets::P;
-        let a = self.synth[P::CA].max(0.0005);
-        let d = self.synth[P::CD].max(0.001);
+        let [ka, kd, _, _] = crate::presets::amp_env(&self.synth);
+        let a = self.synth[ka].max(0.0005);
+        let d = self.synth[kd].max(0.001);
         self.vis.values().any(|v| !v.held && (v.t_off.is_some() || now - v.t_on < a + d * 0.85))
     }
 

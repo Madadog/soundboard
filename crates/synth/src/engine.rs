@@ -1,9 +1,11 @@
-//! Two-operator phase-modulation voice bank with a per-voice LFO, an arpeggiator and a
-//! pattern sequencer whose notes carry their own pitch-bend and slide curves.
-//! Op 2 (modulator, with 2-sample averaged self-feedback) -> Op 1 (carrier).
+//! The voice bank with a per-voice LFO, an arpeggiator and a pattern sequencer whose notes
+//! carry their own pitch-bend and slide curves. Voices play one of two synths, chosen by the
+//! patch: two-operator FM (op 2, the modulator, with 2-sample averaged self-feedback, into
+//! op 1, the carrier), or the wavetable synth in [`wt`].
 //! The host feeds it [`Msg`]s and drains [`Ev`]s after each render.
 
 use crate::presets::{Patch, P};
+use crate::wavetable::Tables;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -128,6 +130,7 @@ pub struct Voice {
     lph: f64,
     sh: f64,
     t: f64,
+    wt: wt::WtState,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +221,8 @@ pub struct Engine {
     idx_c: f64,
     m_t: usize,
     c_t: usize,
+    wtd: wt::WtDerived,
+    wtabs: Option<&'static Tables>,
     rng: u64,
     /// Events since the host last drained them.
     pub events: Vec<Ev>,
@@ -403,6 +408,8 @@ impl Engine {
             idx_c: 0.0,
             m_t: 0,
             c_t: 0,
+            wtd: wt::WtDerived::default(),
+            wtabs: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             events: Vec::with_capacity(64),
         };
@@ -450,6 +457,15 @@ impl Engine {
         let w = |v: f64| if (0.0..4.0).contains(&v) { v as usize } else { 0 };
         self.m_t = w(p[P::MWave]);
         self.c_t = w(p[P::CWave]);
+        self.wtd = wt::WtDerived::new(p, sr);
+        if self.wtd.on && self.wtabs.is_none() {
+            self.wtabs = Some(crate::wavetable::tables());
+        }
+    }
+
+    /// Whether the wavetable synth is playing.
+    pub fn wavetable(&self) -> bool {
+        self.wtd.on
     }
 
     pub fn handle(&mut self, m: Msg) {
@@ -550,6 +566,7 @@ impl Engine {
         self.age += 1;
         let age = self.age;
         let sh = self.random() * 2.0 - 1.0;
+        let seed = self.rng;
         let (idx_c, gph) = (self.idx_c, self.gph);
         let p = self.p;
         let v = &mut self.voices[vi];
@@ -567,6 +584,7 @@ impl Engine {
             v.y2 = 0.0;
             v.a_l = 0.0;
             v.m_l = 0.0;
+            self.wtd.start(&mut v.wt, seed);
         }
         v.a_s = 1;
         v.m_s = 1;
@@ -574,7 +592,11 @@ impl Engine {
         if vel.is_nan() {
             v.vel = 0.0;
         }
-        v.amp = 0.2 * (1.0 - p[P::CVel] * (1.0 - v.vel));
+        v.amp = if self.wtd.on {
+            0.16 * (1.0 - p[P::AVel] * (1.0 - v.vel))
+        } else {
+            0.2 * (1.0 - p[P::CVel] * (1.0 - v.vel))
+        };
         v.gain = v.amp;
         Self::scale_index(&p, v);
         v.ex = ex;
@@ -958,6 +980,7 @@ impl Engine {
     fn block(&mut self, l: &mut [f32], r: &mut [f32]) {
         let len = l.len();
         l.fill(0.0);
+        r.fill(0.0);
         self.arp_tick(len);
         self.seq_tick(len);
         let p = self.p;
@@ -1015,6 +1038,22 @@ impl Engine {
             };
             v.t += len as f64;
             let semis = v.note + v.bend + s_pitch * s + ((l_pitch * fade + s_vib * sp) * lfo) / 100.0;
+            if let (true, Some(tabs)) = (self.wtd.on, self.wtabs) {
+                let am = (1.0 + s_amp * s).max(0.0) * (1.0 - l_amp * fade * (0.5 - 0.5 * lfo));
+                let ctl = wt::Ctl {
+                    semis,
+                    tune,
+                    s,
+                    lfo: lfo * fade,
+                    gain: v.amp * am,
+                    s_cut: p[P::SCut],
+                    s_pos: p[P::SPos],
+                    l_cut: p[P::LCut],
+                    l_pos: p[P::LPos],
+                };
+                wt::voice_block(v, &self.wtd, tabs, l, r, &ctl, sr);
+                continue;
+            }
             let f = tune * 2f64.powf((semis - 69.0) / 12.0);
             let m_inc = (f * m_ratio) / sr;
             let c_inc = (f * c_ratio) / sr;
@@ -1150,7 +1189,9 @@ impl Engine {
         let a1 = &mut self.ap_b1;
         let a2 = &mut self.ap_b2;
         for i in 0..len {
+            // Voices add mid into the left buffer and side into the right.
             let mut x = lbuf[i] as f64;
+            let side = rbuf[i] as f64;
             if clk > 1e-4 {
                 x += (2.0 * PI * cph).sin() * clk * 0.16;
                 cph += cinc;
@@ -1165,7 +1206,7 @@ impl Engine {
             vg += dvg;
             rg += drg;
             let dry = y * vg;
-            let (mut l, mut r) = (dry, dry);
+            let (mut l, mut r) = (dry + side * vg, dry - side * vg);
             if run_rv {
                 // predelay, then two allpasses
                 let pin = pd[pdp] as f64;
@@ -1300,3 +1341,4 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+pub mod wt;

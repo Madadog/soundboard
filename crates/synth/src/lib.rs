@@ -5,3 +5,4 @@ pub mod codec;
 pub mod engine;
 pub mod host;
 pub mod presets;
+pub mod wavetable;

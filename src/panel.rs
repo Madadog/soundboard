@@ -5,7 +5,8 @@ use crate::audio::SCOPE_LEN;
 use crate::engine::Msg;
 use crate::keyboard::{hex_field, piano_span};
 use crate::platform::now;
-use crate::presets::{self, P, PRESETS};
+use crate::presets::{self, P, PRESETS, SYNTH_NAMES};
+use synth::wavetable::{self, TABLE_NAMES};
 use crate::state::*;
 use crate::theme::{self, alpha};
 use crate::widgets::{self, caps, icon, Icon};
@@ -113,9 +114,8 @@ impl App {
     pub fn apply_preset(&mut self, name: &str) {
         self.synth = {
             let mut p = self.synth;
-            p.apply(presets::MOD_DEFAULT);
             if let Some(pr) = presets::preset(name) {
-                p.apply(pr.params);
+                pr.apply_to(&mut p);
             }
             p
         };
@@ -123,6 +123,70 @@ impl App {
         self.modified = false;
         self.params_dirty = true;
         self.save_soon();
+    }
+
+    pub fn wavetable(&self) -> bool {
+        self.synth[P::Synth] >= 0.5
+    }
+
+    /// Switch between the synths. Each keeps its own settings and preset name; one whose preset
+    /// was never changed gets that preset afresh.
+    pub fn set_synth(&mut self, wt: bool) {
+        if wt == self.wavetable() {
+            return;
+        }
+        if let Some(au) = self.audio.as_mut() {
+            au.send(Msg::AllOff);
+        }
+        let name = std::mem::replace(&mut self.preset, self.other_preset.clone());
+        self.other_preset = name;
+        std::mem::swap(&mut self.modified, &mut self.other_modified);
+        self.synth[P::Synth] = if wt { 1.0 } else { 0.0 };
+        if !self.modified {
+            let name = self.preset.clone();
+            self.apply_preset(&name);
+        }
+        self.params_dirty = true;
+        self.save_soon();
+    }
+
+    /// The header's synth name, which opens the menu to pick the synth.
+    fn synth_menu(&mut self, ui: &mut Ui, at: Pos2) {
+        let pal = self.pal;
+        let p = ui.painter().clone();
+        let (a, b) = if self.wavetable() { ("Wave", "table") } else { ("Two-Op", "FM") };
+        let r1 = caps(&p, at, Align2::LEFT_CENTER, a, theme::display(13.0), pal.modc, 0.02);
+        let r2 = caps(&p, pos2(r1.right() + 4.0, at.y), Align2::LEFT_CENTER, b, theme::display(13.0), pal.ink, 0.02);
+        let chev = Rect::from_center_size(pos2(r2.right() + 12.0, at.y + 1.0), vec2(9.0, 5.0));
+        let hit = Rect::from_min_max(pos2(r1.left() - 6.0, at.y - 18.0), pos2(chev.right() + 8.0, at.y + 18.0));
+        let resp = ui.interact(hit, Id::unique("synth-menu"), Sense::click()).on_hover_text("Choose the synth");
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        if resp.hovered() || open {
+            p.rect_filled(hit, 6.0, alpha(pal.ink, 0.06));
+        }
+        p.add(Shape::line(
+            vec![chev.left_top(), pos2(chev.center().x, chev.bottom()), chev.right_top()],
+            Stroke::new(1.8, pal.ink2),
+        ));
+        let mut pick = None;
+        egui::Popup::menu(&resp)
+            .gap(6.0)
+            .width(250.0)
+            .frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line)).corner_radius(10.0).inner_margin(8.0))
+            .show(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let items = [
+                    (SYNTH_NAMES[0], "Two operators, phase modulation with feedback, OPL-style waveforms."),
+                    (SYNTH_NAMES[1], "Two morphing wavetable oscillators with unison, and two filters."),
+                ];
+                if let Some(i) = widgets::option_list(ui, &pal, &items, self.wavetable() as usize) {
+                    pick = Some(i == 1);
+                    ui.close();
+                }
+            });
+        if let Some(wt) = pick {
+            self.set_synth(wt);
+        }
     }
 
     pub fn send_arp(&mut self) {
@@ -225,9 +289,7 @@ impl App {
         let ph = if compact { 6.0 + 40.0 + 4.0 } else { 10.0 + 40.0 + 8.0 };
         let head = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), ph));
         let by = head.top() + if compact { 6.0 } else { 10.0 };
-        let brand_x = rect.left() + 14.0;
-        let r1 = caps(&p, pos2(brand_x, by + 20.0), Align2::LEFT_CENTER, "Two-Op", theme::display(13.0), pal.modc, 0.02);
-        caps(&p, pos2(r1.right() + 4.0, by + 20.0), Align2::LEFT_CENTER, "FM", theme::display(13.0), pal.ink, 0.02);
+        self.synth_menu(ui, pos2(rect.left() + 14.0, by + 20.0));
         let mut bx = rect.right() - 10.0 - 40.0;
         let mut buttons: Vec<(Icon, &str)> = vec![(Icon::Close, "close")];
         if self.fullscreen_ok {
@@ -454,8 +516,14 @@ impl App {
     }
 
     fn env_block(&mut self, ui: &mut Ui, op: char, col: Color32) {
+        let keys = match op {
+            'm' => [P::MA, P::MD, P::MS, P::MR],
+            'e' => [P::EA, P::ED, P::ES, P::ER],
+            'a' => [P::AA, P::AD, P::AS, P::AR],
+            _ => [P::CA, P::CD, P::CS, P::CR],
+        };
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-        let (ka, kd, ks, kr) = if op == 'm' { (P::MA, P::MD, P::MS, P::MR) } else { (P::CA, P::CD, P::CS, P::CR) };
+        let [ka, kd, ks, kr] = keys;
         self.draw_env(ui.painter(), r, self.synth[ka], self.synth[kd], self.synth[ks], self.synth[kr], col);
         for k in [ka, kd, ks, kr] {
             self.param(ui, k, col);
@@ -573,25 +641,181 @@ impl App {
         p.text(pt(300.0, 52.0), Align2::LEFT_CENTER, "OUT", theme::mono(11.0 * s), pal.ink2);
     }
 
-    fn sound_page(&mut self, ui: &mut Ui) {
+    fn presets_section(&mut self, ui: &mut Ui) {
         let pal = self.pal;
+        let wt = self.wavetable() as u8;
         widgets::section(
             ui,
             &pal,
             true,
             |ui| widgets::heading(ui, &pal, "Presets"),
             |ui| {
-                let items: Vec<(String, bool)> = PRESETS.iter().map(|p| (p.name.to_string(), p.name == self.preset)).collect();
+                let list: Vec<&presets::Preset> = PRESETS.iter().filter(|p| p.synth == wt).collect();
+                let items: Vec<(String, bool)> = list.iter().map(|p| (p.name.to_string(), p.name == self.preset)).collect();
                 if let Some(i) = widgets::chips(ui, &pal, &items) {
-                    self.apply_preset(PRESETS[i].name);
+                    self.apply_preset(list[i].name);
                 }
                 widgets::note(
                     ui,
                     &pal,
-                    "Presets set the operators, the LFO and the slide routing. The arpeggiator and keyboard settings stay as they are.",
+                    if wt == 1 {
+                        "Presets set the oscillators, filters, envelopes, the LFO and the slide routing. The arpeggiator and keyboard settings stay as they are."
+                    } else {
+                        "Presets set the operators, the LFO and the slide routing. The arpeggiator and keyboard settings stay as they are."
+                    },
                 );
             },
         );
+    }
+
+    fn osc_section(&mut self, ui: &mut Ui, n: usize) {
+        let pal = self.pal;
+        let (col, k) = if n == 1 {
+            (pal.car, [P::W1Wave, P::W1Pos, P::W1Semi, P::W1Fine, P::W1Lvl, P::W1Uni, P::W1Det])
+        } else {
+            (pal.modc, [P::W2Wave, P::W2Pos, P::W2Semi, P::W2Fine, P::W2Lvl, P::W2Uni, P::W2Det])
+        };
+        let table = (self.synth[k[0]] as usize).min(TABLE_NAMES.len() - 1);
+        let pos = self.synth[k[1]];
+        let right = format!("{}{}", TABLE_NAMES[table], if self.synth[k[5]] > 1.5 { format!(" ×{}", self.synth[k[5]].round()) } else { String::new() });
+        widgets::section(
+            ui,
+            &pal,
+            false,
+            |ui| Self::op_heading(pal, ui, &n.to_string(), &format!("Oscillator {n}"), col, &right),
+            |ui| {
+                let cap = format!("{} table · position {}%", TABLE_NAMES[table], (pos * 100.0).round());
+                if let Some(i) = widgets::wave_picker(ui, &pal, TABLE_NAMES.len(), &|i, x| wavetable::shape(i, pos, x), table, col, &cap) {
+                    self.set_param(k[0], i as f64);
+                }
+                self.param(ui, k[1], col);
+                self.morph_strip(ui, table, pos, col);
+                for &key in &k[2..] {
+                    self.param(ui, key, col);
+                }
+                if n == 1 {
+                    self.param(ui, P::WFm, col);
+                    widgets::note(
+                        ui,
+                        &pal,
+                        "Position morphs through the table. Voices stacks detuned copies (a “super” oscillator); detune is the outermost copies’ offset. FM from 2 lets oscillator 2 modulate this one’s phase.",
+                    );
+                }
+            },
+        );
+    }
+
+    /// The table's frames side by side, with the current position marked.
+    fn morph_strip(&self, ui: &mut Ui, table: usize, pos: f64, col: Color32) {
+        let pal = self.pal;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 6.0, pal.panel2);
+        let n = 9;
+        let w = r.width() / n as f32;
+        for f in 0..n {
+            let fp = f as f64 / (n - 1) as f64;
+            let cell = Rect::from_min_size(pos2(r.left() + f as f32 * w, r.top()), vec2(w, r.height())).shrink2(vec2(3.0, 7.0));
+            let near = (fp - pos).abs() < 0.5 / (n - 1) as f64;
+            let ink = if near { col } else { alpha(pal.ink2, 0.55) };
+            let pts: Vec<Pos2> = (0..=32)
+                .map(|j| {
+                    let x = j as f64 / 32.0;
+                    pos2(cell.left() + x as f32 * cell.width(), cell.center().y - wavetable::shape(table, fp, x.min(0.9999)) as f32 * cell.height() * 0.5)
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(if near { 1.8 } else { 1.2 }, ink)));
+        }
+        let x = r.left() + w * 0.5 + (r.width() - w) * pos as f32;
+        p.line_segment([pos2(x, r.top() + 2.0), pos2(x, r.bottom() - 2.0)], Stroke::new(1.0, alpha(col, 0.6)));
+    }
+
+    fn filter_block(&mut self, ui: &mut Ui, n: usize, col: Color32) {
+        let pal = self.pal;
+        let k = if n == 1 {
+            [P::F1Mode, P::F1Cut, P::F1Res, P::F1Env, P::F1Key]
+        } else {
+            [P::F2Mode, P::F2Cut, P::F2Res, P::F2Env, P::F2Key]
+        };
+        widgets::sub_heading(ui, &pal, &format!("Filter {n}"));
+        let mode = (self.synth[k[0]] as usize).min(4);
+        if let Some(i) = widgets::segmented(ui, &pal, &FILTER_MODES, Some(mode)) {
+            self.set_param(k[0], i as f64);
+        }
+        if mode != 0 {
+            for &key in &k[1..] {
+                self.param(ui, key, col);
+            }
+        }
+    }
+
+    fn wt_sound_page(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        self.presets_section(ui);
+        self.osc_section(ui, 1);
+        self.osc_section(ui, 2);
+        let col = pal.lfo;
+        widgets::section(
+            ui,
+            &pal,
+            false,
+            |ui| widgets::heading(ui, &pal, "Filters"),
+            |ui| {
+                self.filter_block(ui, 1, col);
+                self.filter_block(ui, 2, col);
+                widgets::sub_heading(ui, &pal, "Routing");
+                let par = self.synth[P::FRoute] >= 0.5;
+                if let Some(i) = widgets::segmented(ui, &pal, &["1 then 2", "1 and 2 mixed"], Some(par as usize)) {
+                    self.set_param(P::FRoute, i as f64);
+                }
+                widgets::note(
+                    ui,
+                    &pal,
+                    "State-variable filters. Mod env is how far the mod envelope moves the cutoff; key track makes the cutoff follow the note.",
+                );
+            },
+        );
+        widgets::section(
+            ui,
+            &pal,
+            false,
+            |ui| widgets::heading(ui, &pal, "Mod envelope"),
+            |ui| {
+                self.env_block(ui, 'e', col);
+                self.param(ui, P::EPos, col);
+                widgets::note(ui, &pal, "Sweeps the filters (by their Mod env amounts) and, by Position, both oscillators’ wavetable position.");
+            },
+        );
+        widgets::section(
+            ui,
+            &pal,
+            false,
+            |ui| widgets::heading(ui, &pal, "Amp envelope"),
+            |ui| {
+                self.env_block(ui, 'a', pal.car);
+                self.param(ui, P::AVel, pal.car);
+            },
+        );
+        widgets::section(
+            ui,
+            &pal,
+            false,
+            |ui| widgets::heading(ui, &pal, "Output"),
+            |ui| {
+                for k in [P::Vol, P::Rev, P::WSpread, P::Tune] {
+                    self.param(ui, k, pal.ink2);
+                }
+            },
+        );
+    }
+
+    fn sound_page(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        if self.wavetable() {
+            self.wt_sound_page(ui);
+            return;
+        }
+        self.presets_section(ui);
         widgets::section(ui, &pal, false, |ui| widgets::heading(ui, &pal, "Algorithm"), |ui| self.algo(ui));
         let mratio = fmt_ratio(self.synth[P::MCoarse], self.synth[P::MFine]);
         widgets::section(
@@ -669,13 +893,19 @@ impl App {
                     self.set_param(P::LSync, if on { 0.0 } else { 1.0 });
                 }
                 widgets::sub_heading(ui, &pal, "Always on");
-                for k in [P::LPitch, P::LIndex, P::LAmp] {
+                let wt = self.wavetable();
+                let keys: &[P] = if wt { &[P::LPitch, P::LCut, P::LPos, P::LAmp] } else { &[P::LPitch, P::LIndex, P::LAmp] };
+                for &k in keys {
                     self.param(ui, k, col);
                 }
                 widgets::note(
                     ui,
                     &pal,
-                    "Vibrato is in cents. Index wobbles the modulation depth for a moving timbre, and tremolo dips the level. Delay fades the LFO in after each note starts.",
+                    if wt {
+                        "Vibrato is in cents. Cutoff wobbles both filters (in octaves), position sweeps the wavetables, and tremolo dips the level. Delay fades the LFO in after each note starts."
+                    } else {
+                        "Vibrato is in cents. Index wobbles the modulation depth for a moving timbre, and tremolo dips the level. Delay fades the LFO in after each note starts."
+                    },
                 );
             },
         );
@@ -713,7 +943,12 @@ impl App {
                     &pal,
                     "Each finger’s vertical slide is its own mod wheel. These set how far each destination moves at full slide; vibrato uses the LFO’s shape and rate.",
                 );
-                for k in [P::SIndex, P::SVib, P::SPitch, P::SFb, P::SAmp, P::SRate] {
+                let keys = if self.wavetable() {
+                    [P::SCut, P::SVib, P::SPitch, P::SPos, P::SAmp, P::SRate]
+                } else {
+                    [P::SIndex, P::SVib, P::SPitch, P::SFb, P::SAmp, P::SRate]
+                };
+                for k in keys {
                     self.param(ui, k, col);
                 }
                 widgets::note(

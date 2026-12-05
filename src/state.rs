@@ -48,6 +48,7 @@ pub fn iv_name(st: i32) -> String {
     }
 }
 
+pub const FILTER_MODES: [&str; 5] = ["Off", "Low", "Band", "High", "Notch"];
 pub const WAVE_NAMES: [&str; 4] = ["Sine", "Half-sine", "Abs-sine", "Quarter-sine"];
 pub const LFO_NAMES: [&str; 5] = ["Sine", "Triangle", "Square", "Saw down", "Random steps"];
 pub const ARP_DIVS: [(f64, &str); 6] = [(1.0, "1/4"), (2.0, "1/8"), (3.0, "1/8T"), (4.0, "1/16"), (6.0, "1/16T"), (8.0, "1/32")];
@@ -163,6 +164,22 @@ fn fmt_tune(v: f64) -> String {
 fn fmt_none(_: f64) -> String {
     String::new()
 }
+fn fmt_semi(v: f64) -> String {
+    format!("{}{} st", sgn(v, 0.5), v.abs().round())
+}
+fn fmt_scents(v: f64) -> String {
+    format!("{}{} ct", sgn(v, 0.5), v.abs().round())
+}
+fn fmt_count(v: f64) -> String {
+    format!("{}", v.round())
+}
+fn fmt_freq(v: f64) -> String {
+    if v < 1000.0 {
+        format!("{} Hz", v.round())
+    } else {
+        format!("{:.2} kHz", v / 1000.0)
+    }
+}
 
 const fn spec(label: &'static str, kind: Kind, min: f64, max: f64, fmt: fn(f64) -> String) -> Spec {
     Spec {
@@ -218,6 +235,32 @@ pub fn spec_of(p: P) -> Spec {
         SFb => bi("Feedback", -1.0, 1.0, fmt_spct),
         SAmp => bi("Level", -1.0, 1.0, fmt_spct),
         SRate => bi("LFO rate", -2.0, 2.0, fmt_oct),
+        Synth => spec("", Int, 0.0, 1.0, fmt_none),
+        W1Wave | W2Wave => spec("", Wave, 0.0, 4.0, fmt_none),
+        W1Pos | W2Pos => spec("Position", Lin, 0.0, 1.0, pct),
+        W1Semi | W2Semi => spec("Pitch", Int, -24.0, 24.0, fmt_semi),
+        W1Fine | W2Fine => bi("Fine", -50.0, 50.0, fmt_scents),
+        W1Lvl | W2Lvl => spec("Level", Lin, 0.0, 1.0, pct),
+        W1Uni | W2Uni => spec("Voices", Int, 1.0, 7.0, fmt_count),
+        W1Det | W2Det => spec("Detune", Pow(2), 0.0, 100.0, fmt_cents),
+        WFm => spec("FM from 2", Pow(2), 0.0, 1.0, pct),
+        WSpread => spec("Stereo width", Lin, 0.0, 1.0, pct),
+        F1Mode | F2Mode => spec("", Int, 0.0, 4.0, fmt_none),
+        F1Cut | F2Cut => spec("Cutoff", Log, 20.0, 20000.0, fmt_freq),
+        F1Res | F2Res => spec("Resonance", Lin, 0.0, 1.0, pct),
+        F1Env | F2Env => bi("Mod env", -6.0, 6.0, fmt_oct),
+        F1Key | F2Key => spec("Key track", Lin, 0.0, 1.0, pct),
+        FRoute => spec("", Int, 0.0, 1.0, fmt_none),
+        EA | AA => spec("Attack", Time, 0.0, 5.0, fmt_time),
+        ED | AD => spec("Decay", Time, 0.005, 10.0, fmt_time),
+        ES | AS => spec("Sustain", Lin, 0.0, 1.0, pct),
+        ER | AR => spec("Release", Time, 0.005, 10.0, fmt_time),
+        EPos => bi("Position", -1.0, 1.0, fmt_spct),
+        AVel => spec("Velocity", Lin, 0.0, 1.0, pct),
+        SCut => bi("Cutoff", -4.0, 4.0, fmt_oct),
+        SPos => bi("Position", -1.0, 1.0, fmt_spct),
+        LCut => spec("Cutoff", Lin, 0.0, 4.0, fmt_oct),
+        LPos => spec("Position", Lin, 0.0, 1.0, pct),
         Vol => spec("Volume", Pow(2), 0.0, 1.0, fmt_db),
         Rev => spec("Reverb", Lin, 0.0, 1.0, pct),
         Tune => Spec {
@@ -781,6 +824,9 @@ pub struct Saved {
     pub roll: RollUi,
     pub preset: String,
     pub modified: bool,
+    /// The other synth's preset name and whether it was changed, kept for switching back.
+    pub other_preset: String,
+    pub other_modified: bool,
     pub tab: Tab,
 }
 
@@ -788,18 +834,23 @@ impl Saved {
     pub fn load(text: Option<&str>, portrait: bool) -> Saved {
         let v: Option<Value> = text.and_then(|t| serde_json::from_str(t).ok()).filter(|v: &Value| v.get("v") == Some(&json!(1)));
         let g = |k: &str| v.as_ref().and_then(|v| v.get(k));
-        let preset = g("preset")
-            .and_then(|p| p.as_str())
-            .filter(|p| presets::preset(p).is_some())
-            .unwrap_or("E-Piano")
-            .to_string();
+        let synth = patch_from_json(g("synth"));
+        let wt = synth[P::Synth] >= 0.5;
+        let named = |k: &str, wt: bool| {
+            g(k).and_then(|p| p.as_str())
+                .filter(|p| presets::preset(p).is_some_and(|pr| (pr.synth == 1) == wt))
+                .unwrap_or(if wt { "Supersaw" } else { "E-Piano" })
+                .to_string()
+        };
         Saved {
-            synth: patch_from_json(g("synth")),
+            preset: named("preset", wt),
+            other_preset: named("otherPreset", !wt),
+            other_modified: g("otherModified").and_then(|m| m.as_bool()).unwrap_or(false),
+            synth,
             kb: Kb::from_json(g("kb"), portrait),
             arp: Arp::from_json(g("arp")),
             song: Song::from_json(g("song"), g("arp").and_then(|a| a.get("bpm"))),
             roll: RollUi::from_json(g("roll")),
-            preset,
             modified: g("modified").and_then(|m| m.as_bool()).unwrap_or(false),
             tab: match g("tab").and_then(|t| t.as_str()) {
                 Some("mod") => Tab::Mod,
@@ -819,6 +870,8 @@ impl Saved {
             "roll": self.roll.to_json(),
             "preset": self.preset,
             "modified": self.modified,
+            "otherPreset": self.other_preset,
+            "otherModified": self.other_modified,
             "tab": self.tab.key(),
         })
         .to_string()

@@ -31,6 +31,8 @@ pub struct App {
     pub roll_ui: RollUi,
     pub preset: String,
     pub modified: bool,
+    pub other_preset: String,
+    pub other_modified: bool,
     pub tab: Tab,
 
     pub audio: Option<Audio>,
@@ -92,6 +94,8 @@ impl App {
             roll_ui: s.roll,
             preset: s.preset,
             modified: s.modified,
+            other_preset: s.other_preset,
+            other_modified: s.other_modified,
             tab: s.tab,
             audio: None,
             audio_err: None,
@@ -137,6 +141,8 @@ impl App {
             roll: self.roll_ui,
             preset: self.preset.clone(),
             modified: self.modified,
+            other_preset: self.other_preset.clone(),
+            other_modified: self.other_modified,
             tab: self.tab,
         }
     }

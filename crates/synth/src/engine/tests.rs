@@ -52,7 +52,7 @@ fn run(p: &[(P, f64)], notes: &[i32], hold_s: f64, tail_s: f64, slide: bool) -> 
             e.handle(Msg::Expr(1, (b as f64 / 30.0).sin()));
         }
         e.render(&mut l, &mut r);
-        for &x in &l {
+        for &x in l.iter().chain(&r) {
             if !x.is_finite() {
                 nan = true;
             }
@@ -69,7 +69,10 @@ fn run(p: &[(P, f64)], notes: &[i32], hold_s: f64, tail_s: f64, slide: bool) -> 
 #[test]
 fn presets_are_finite_and_free_their_voices() {
     for pr in PRESETS {
-        let r = run(pr.params, &[48, 55, 60, 64], 1.2, 9.0, true);
+        let mut p = synth_default();
+        pr.apply_to(&mut p);
+        let pairs: Vec<(P, f64)> = P::ALL.iter().map(|&k| (k, p[k])).collect();
+        let r = run(&pairs, &[48, 55, 60, 64], 1.2, 9.0, true);
         assert!(!r.nan && r.active == 0 && r.peak > 0.05 && r.peak <= 1.0001, "preset {}: peak {}", pr.name, r.peak);
     }
 }
@@ -527,4 +530,127 @@ fn curve_interpolates_and_holds_ends() {
     assert_eq!(curve(&c, 2.0), 0.0);
     assert_eq!(curve(&c, 9.0), -2.0);
     assert_eq!(curve(&[], 1.0), 0.0);
+}
+
+/* ---------- wavetable synth ---------- */
+
+fn wt(extra: &[(P, f64)]) -> Vec<(P, f64)> {
+    let mut v = vec![(P::Synth, 1.0), (P::Rev, 0.0)];
+    v.extend_from_slice(extra);
+    v
+}
+
+/// Render `secs` of one held note; returns left and right.
+fn render_note(p: &[(P, f64)], n: i32, secs: f64) -> (Vec<f32>, Vec<f32>) {
+    let mut e = Engine::new(SR, 16);
+    e.handle(Msg::Patch(patch(p)));
+    assert!(e.wavetable() == (patch(p)[P::Synth] >= 0.5));
+    e.handle(on(1, n, 0.9));
+    let blocks = (secs * SR / 128.0) as usize;
+    let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
+    let (mut ol, mut or) = (Vec::new(), Vec::new());
+    for _ in 0..blocks {
+        e.render(&mut l, &mut r);
+        ol.extend_from_slice(&l);
+        or.extend_from_slice(&r);
+    }
+    (ol, or)
+}
+
+fn rms(x: &[f32]) -> f64 {
+    (x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / x.len() as f64).sqrt()
+}
+
+/// Energy of the first difference: grows with high-frequency content.
+fn bright(x: &[f32]) -> f64 {
+    let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
+    rms(&d) / rms(x).max(1e-12)
+}
+
+#[test]
+fn wavetable_low_pass_darkens() {
+    let open = wt(&[(P::F1Mode, 0.0), (P::W1Uni, 1.0), (P::W2Lvl, 0.0), (P::WSpread, 0.0)]);
+    let shut = wt(&[(P::F1Mode, 1.0), (P::F1Cut, 300.0), (P::F1Env, 0.0), (P::F1Key, 0.0), (P::W1Uni, 1.0), (P::W2Lvl, 0.0), (P::WSpread, 0.0)]);
+    let (a, _) = render_note(&open, 57, 0.4);
+    let (b, _) = render_note(&shut, 57, 0.4);
+    let (a, b) = (&a[4800..], &b[4800..]);
+    assert!(rms(a) > 0.02 && rms(b) > 0.005);
+    assert!(bright(b) < 0.4 * bright(a), "{} vs {}", bright(b), bright(a));
+}
+
+#[test]
+fn wavetable_unison_spreads_in_stereo() {
+    let (l, r) = render_note(&wt(&[(P::W1Uni, 7.0), (P::W1Det, 25.0), (P::WSpread, 1.0)]), 60, 0.3);
+    let diff: f64 = l.iter().zip(&r).map(|(a, b)| ((a - b) as f64).abs()).sum();
+    assert!(diff / l.len() as f64 > 1e-3);
+    let (l, r) = render_note(&wt(&[(P::W1Uni, 7.0), (P::W1Det, 25.0), (P::WSpread, 0.0)]), 60, 0.3);
+    assert!(l.iter().zip(&r).all(|(a, b)| (a - b).abs() < 1e-6));
+}
+
+#[test]
+fn wavetable_high_notes_stay_band_limited() {
+    // A saw at 7 kHz: only its fundamental and second harmonic fit under 24 kHz, so the output
+    // is close to their sum, with no aliases making it much brighter.
+    let (l, _) = render_note(&wt(&[(P::F1Mode, 0.0), (P::W1Uni, 1.0), (P::W2Lvl, 0.0), (P::WSpread, 0.0)]), 117, 0.2);
+    let x = &l[2400..];
+    let f = 440.0 * 2f64.powf((117.0 - 69.0) / 12.0);
+    // The first difference of a sine of frequency f has rms 2 sin(pi f / sr) times its own.
+    let sine = 2.0 * (PI * f / SR).sin();
+    let second = 2.0 * (PI * 2.0 * f / SR).sin();
+    assert!(bright(x) <= second * 1.05 && bright(x) >= sine * 0.95, "{} in {sine}..{second}", bright(x));
+}
+
+#[test]
+fn wavetable_every_table_mode_and_route_is_bounded() {
+    for table in 0..crate::wavetable::TABLES {
+        for mode in 0..5 {
+            let r = run(
+                &wt(&[
+                    (P::W1Wave, table as f64),
+                    (P::W2Wave, ((table + 2) % 5) as f64),
+                    (P::W1Uni, 7.0),
+                    (P::W2Uni, 7.0),
+                    (P::W1Det, 100.0),
+                    (P::W2Lvl, 1.0),
+                    (P::W1Lvl, 1.0),
+                    (P::WFm, 1.0),
+                    (P::F1Mode, mode as f64),
+                    (P::F2Mode, ((mode + 1) % 5) as f64),
+                    (P::F1Res, 1.0),
+                    (P::F2Res, 1.0),
+                    (P::F1Env, 6.0),
+                    (P::FRoute, (mode % 2) as f64),
+                    (P::EPos, 1.0),
+                    (P::SPos, 1.0),
+                    (P::SCut, 4.0),
+                    (P::LCut, 4.0),
+                    (P::LPos, 1.0),
+                    (P::AR, 0.3),
+                ]),
+                &[36, 60, 84, 108],
+                0.6,
+                2.0,
+                true,
+            );
+            assert!(!r.nan && r.active == 0 && r.peak > 0.01 && r.peak <= 1.0001, "table {table} mode {mode}: {}", r.peak);
+        }
+    }
+}
+
+/// Cost of the heaviest wavetable patch (run with --ignored --nocapture).
+#[test]
+#[ignore]
+fn wavetable_cost() {
+    let mut e = Engine::new(SR, 16);
+    e.handle(Msg::Patch(patch(&wt(&[(P::W1Uni, 7.0), (P::W2Uni, 7.0), (P::W2Lvl, 0.5), (P::F2Mode, 3.0), (P::WSpread, 1.0)]))));
+    for i in 0..16 {
+        e.handle(on(i + 1, 40 + i as i32 * 3, 0.8));
+    }
+    let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
+    let blocks = (SR / 128.0) as usize;
+    let t = std::time::Instant::now();
+    for _ in 0..blocks {
+        e.render(&mut l, &mut r);
+    }
+    println!("16 voices x 14 unison copies, 1 s of audio in {:?}", t.elapsed());
 }

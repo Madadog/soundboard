@@ -26,9 +26,35 @@ params! {
     LWave = "lWave", LRate = "lRate", LDelay = "lDelay", LSync = "lSync", LPitch = "lPitch", LIndex = "lIndex", LAmp = "lAmp",
     SIndex = "sIndex", SVib = "sVib", SPitch = "sPitch", SFb = "sFb", SAmp = "sAmp", SRate = "sRate",
     Tune = "tune", Vol = "vol", Rev = "rev",
+    // Which synth plays: 0 two-op FM, 1 wavetable.
+    Synth = "synth",
+    // Wavetable oscillators 1 and 2: table, position, pitch, level, unison voices and detune.
+    W1Wave = "w1Wave", W1Pos = "w1Pos", W1Semi = "w1Semi", W1Fine = "w1Fine", W1Lvl = "w1Lvl", W1Uni = "w1Uni", W1Det = "w1Det",
+    W2Wave = "w2Wave", W2Pos = "w2Pos", W2Semi = "w2Semi", W2Fine = "w2Fine", W2Lvl = "w2Lvl", W2Uni = "w2Uni", W2Det = "w2Det",
+    WFm = "wFm", WSpread = "wSpread",
+    // Two state-variable filters and their routing.
+    F1Mode = "f1Mode", F1Cut = "f1Cut", F1Res = "f1Res", F1Env = "f1Env", F1Key = "f1Key",
+    F2Mode = "f2Mode", F2Cut = "f2Cut", F2Res = "f2Res", F2Env = "f2Env", F2Key = "f2Key",
+    FRoute = "fRoute",
+    // Mod envelope (filters, wavetable position) and amp envelope.
+    EA = "eA", ED = "eD", ES = "eS", ER = "eR", EPos = "ePos",
+    AA = "aA", AD = "aD", AS = "aS", AR = "aR", AVel = "aVel",
+    // Wavetable-only slide and LFO destinations.
+    SCut = "sCut", SPos = "sPos", LCut = "lCut", LPos = "lPos",
 }
 
-pub const NPARAMS: usize = 35;
+pub const NPARAMS: usize = P::ALL.len();
+
+pub const SYNTH_NAMES: [&str; 2] = ["Two-Op FM", "Wavetable"];
+
+/// The amp envelope's parameters (attack, decay, sustain, release) for the patch's synth.
+pub fn amp_env(p: &Patch) -> [P; 4] {
+    if p[P::Synth] >= 0.5 {
+        [P::AA, P::AD, P::AS, P::AR]
+    } else {
+        [P::CA, P::CD, P::CS, P::CR]
+    }
+}
 
 /// A full patch: one value per [`P`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +119,8 @@ impl Patch {
             (Vol, 0.8),
             (Rev, 0.2),
         ]);
+        p.apply(WT_BASE);
+        p.apply(&[(SCut, 0.0), (SPos, 0.0), (LCut, 0.0), (LPos, 0.0)]);
         p
     }
 }
@@ -112,6 +140,52 @@ pub const MOD_DEFAULT: &[(P, f64)] = &[
     (P::SFb, 0.0),
     (P::SAmp, 0.0),
     (P::SRate, 0.0),
+    (P::SCut, 2.0),
+    (P::SPos, 0.0),
+    (P::LCut, 0.0),
+    (P::LPos, 0.0),
+];
+
+/// The wavetable synth's starting point: a stacked saw with a sub octave through a low-pass.
+/// Wavetable presets start from these.
+pub const WT_BASE: &[(P, f64)] = &[
+    (P::W1Wave, 0.0),
+    (P::W1Pos, 0.5),
+    (P::W1Semi, 0.0),
+    (P::W1Fine, 0.0),
+    (P::W1Lvl, 0.8),
+    (P::W1Uni, 5.0),
+    (P::W1Det, 18.0),
+    (P::W2Wave, 0.0),
+    (P::W2Pos, 0.5),
+    (P::W2Semi, -12.0),
+    (P::W2Fine, 0.0),
+    (P::W2Lvl, 0.35),
+    (P::W2Uni, 1.0),
+    (P::W2Det, 0.0),
+    (P::WFm, 0.0),
+    (P::WSpread, 0.7),
+    (P::F1Mode, 1.0),
+    (P::F1Cut, 2400.0),
+    (P::F1Res, 0.15),
+    (P::F1Env, 2.0),
+    (P::F1Key, 0.5),
+    (P::F2Mode, 0.0),
+    (P::F2Cut, 800.0),
+    (P::F2Res, 0.1),
+    (P::F2Env, 0.0),
+    (P::F2Key, 0.0),
+    (P::FRoute, 0.0),
+    (P::EA, 0.005),
+    (P::ED, 0.6),
+    (P::ES, 0.3),
+    (P::ER, 0.4),
+    (P::EPos, 0.0),
+    (P::AA, 0.005),
+    (P::AD, 1.0),
+    (P::AS, 0.85),
+    (P::AR, 0.35),
+    (P::AVel, 0.5),
 ];
 
 const SYNTH_BASE: &[(P, f64)] = &[
@@ -143,6 +217,7 @@ const SYNTH_BASE: &[(P, f64)] = &[
 pub fn synth_default() -> Patch {
     let mut p = Patch([0.0; NPARAMS]);
     p.apply(SYNTH_BASE);
+    p.apply(WT_BASE);
     p.apply(MOD_DEFAULT);
     p
 }
@@ -151,6 +226,8 @@ pub fn synth_default() -> Patch {
 /// lPitch and sVib are in cents, sIndex and sRate in octaves, sPitch in semitones.
 pub struct Preset {
     pub name: &'static str,
+    /// 0 two-op FM, 1 wavetable. Wavetable presets build on [`WT_BASE`].
+    pub synth: u8,
     pub params: &'static [(P, f64)],
 }
 
@@ -158,6 +235,7 @@ use P::*;
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "E-Piano",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 0.0),
@@ -185,6 +263,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Bell",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 40.0),
@@ -211,6 +290,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "FM Bass",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 0.0),
@@ -238,6 +318,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Brass",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 0.0),
@@ -268,6 +349,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Organ",
+        synth: 0,
         params: &[
             (MCoarse, 2.0),
             (MFine, 0.0),
@@ -299,6 +381,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Clav",
+        synth: 0,
         params: &[
             (MCoarse, 3.0),
             (MFine, 0.0),
@@ -325,6 +408,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Marimba",
+        synth: 0,
         params: &[
             (MCoarse, 4.0),
             (MFine, 0.0),
@@ -351,6 +435,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Chip Lead",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 0.0),
@@ -380,6 +465,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Glass Pad",
+        synth: 0,
         params: &[
             (MCoarse, 2.0),
             (MFine, 1.0),
@@ -411,6 +497,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Init",
+        synth: 0,
         params: &[
             (MCoarse, 1.0),
             (MFine, 0.0),
@@ -435,6 +522,189 @@ pub const PRESETS: &[Preset] = &[
             (SIndex, 0.0),
         ],
     },
+    // Wavetable presets (Tune, volume and reverb as in the FM ones; the rest from WT_BASE).
+    Preset {
+        name: "Supersaw",
+        synth: 1,
+        params: &[(W1Uni, 7.0), (W1Det, 22.0), (WSpread, 0.85), (F1Cut, 3200.0), (F1Env, 1.5), (AA, 0.01), (AR, 0.45), (Rev, 0.3)],
+    },
+    Preset {
+        name: "PWM Strings",
+        synth: 1,
+        params: &[
+            (W1Wave, 1.0),
+            (W1Pos, 0.25),
+            (W1Uni, 3.0),
+            (W1Det, 12.0),
+            (W2Wave, 1.0),
+            (W2Pos, 0.55),
+            (W2Semi, 0.0),
+            (W2Fine, 7.0),
+            (W2Lvl, 0.6),
+            (W2Uni, 3.0),
+            (W2Det, 9.0),
+            (F1Cut, 3500.0),
+            (F1Env, 0.6),
+            (F1Key, 0.3),
+            (EA, 0.4),
+            (ED, 1.5),
+            (ES, 0.5),
+            (AA, 0.3),
+            (AS, 0.9),
+            (AR, 0.9),
+            (LWave, 1.0),
+            (LRate, 0.7),
+            (LPos, 0.35),
+            (Rev, 0.4),
+        ],
+    },
+    Preset {
+        name: "Sync Lead",
+        synth: 1,
+        params: &[
+            (W1Wave, 2.0),
+            (W1Pos, 0.15),
+            (W1Uni, 2.0),
+            (W1Det, 7.0),
+            (W2Lvl, 0.0),
+            (EPos, 0.6),
+            (EA, 0.0),
+            (ED, 0.5),
+            (ES, 0.15),
+            (F1Cut, 6000.0),
+            (F1Res, 0.25),
+            (F1Env, 0.0),
+            (AS, 1.0),
+            (AR, 0.2),
+            (SPos, 0.5),
+            (SVib, 30.0),
+            (SCut, 0.0),
+        ],
+    },
+    Preset {
+        name: "Formant Pad",
+        synth: 1,
+        params: &[
+            (W1Wave, 3.0),
+            (W1Pos, 0.3),
+            (W1Uni, 5.0),
+            (W1Det, 14.0),
+            (W2Wave, 3.0),
+            (W2Pos, 0.6),
+            (W2Semi, 12.0),
+            (W2Lvl, 0.3),
+            (W2Uni, 3.0),
+            (W2Det, 10.0),
+            (F1Mode, 1.0),
+            (F1Cut, 2800.0),
+            (F1Env, 0.0),
+            (F2Mode, 4.0),
+            (F2Cut, 1200.0),
+            (F2Res, 0.3),
+            (AA, 0.6),
+            (AD, 2.0),
+            (AS, 0.8),
+            (AR, 1.6),
+            (LWave, 0.0),
+            (LRate, 0.25),
+            (LPos, 0.3),
+            (LSync, 0.0),
+            (SPos, 0.6),
+            (SCut, 0.0),
+            (Rev, 0.5),
+        ],
+    },
+    Preset {
+        name: "Acid Bass",
+        synth: 1,
+        params: &[
+            (W1Uni, 1.0),
+            (W1Det, 0.0),
+            (W1Lvl, 0.9),
+            (W2Lvl, 0.0),
+            (WSpread, 0.0),
+            (F1Cut, 220.0),
+            (F1Res, 0.78),
+            (F1Env, 4.5),
+            (F1Key, 0.3),
+            (EA, 0.0),
+            (ED, 0.35),
+            (ES, 0.0),
+            (ER, 0.2),
+            (AA, 0.002),
+            (AD, 0.4),
+            (AS, 0.8),
+            (AR, 0.08),
+            (AVel, 0.3),
+            (SCut, 3.0),
+            (Rev, 0.08),
+        ],
+    },
+    Preset {
+        name: "Fold Pluck",
+        synth: 1,
+        params: &[
+            (W1Wave, 4.0),
+            (W1Pos, 0.65),
+            (W1Uni, 3.0),
+            (W1Det, 8.0),
+            (W2Wave, 0.0),
+            (W2Pos, 0.0),
+            (W2Semi, 0.0),
+            (W2Lvl, 0.25),
+            (EPos, -0.6),
+            (EA, 0.0),
+            (ED, 0.45),
+            (ES, 0.0),
+            (F1Cut, 7000.0),
+            (F1Env, 0.0),
+            (AA, 0.001),
+            (AD, 1.4),
+            (AS, 0.0),
+            (AR, 0.9),
+            (Rev, 0.35),
+        ],
+    },
+    Preset {
+        name: "Hollow Keys",
+        synth: 1,
+        params: &[
+            (W1Pos, 0.0),
+            (W1Uni, 1.0),
+            (W1Lvl, 0.9),
+            (W2Pos, 0.25),
+            (W2Semi, 12.0),
+            (W2Lvl, 0.0),
+            (WFm, 0.3),
+            (WSpread, 0.0),
+            (F1Cut, 9000.0),
+            (F1Env, 0.0),
+            (EPos, 0.0),
+            (AA, 0.002),
+            (AD, 1.6),
+            (AS, 0.25),
+            (AR, 0.6),
+            (AVel, 0.7),
+            (Rev, 0.3),
+        ],
+    },
+    Preset {
+        name: "WT Init",
+        synth: 1,
+        params: &[
+            (W1Uni, 1.0),
+            (W1Det, 0.0),
+            (W2Lvl, 0.0),
+            (WSpread, 0.0),
+            (F1Mode, 0.0),
+            (F1Env, 0.0),
+            (AA, 0.002),
+            (AD, 1.0),
+            (AS, 1.0),
+            (AR, 0.2),
+            (SCut, 0.0),
+        ],
+    },
 ];
 
 pub fn preset(name: &str) -> Option<&'static Preset> {
@@ -444,11 +714,23 @@ pub fn preset(name: &str) -> Option<&'static Preset> {
 /// A patch made from the defaults, then the modulation defaults, then a preset.
 pub fn patch_for(name: &str) -> Patch {
     let mut p = synth_default();
-    p.apply(MOD_DEFAULT);
     if let Some(pr) = preset(name) {
-        p.apply(pr.params);
+        pr.apply_to(&mut p);
     }
     p
+}
+
+impl Preset {
+    /// Apply over a patch: the modulation defaults, the wavetable base for wavetable presets,
+    /// the synth choice, then the preset's own values. Other synth's settings stay.
+    pub fn apply_to(&self, p: &mut Patch) {
+        p.apply(MOD_DEFAULT);
+        if self.synth == 1 {
+            p.apply(WT_BASE);
+        }
+        p[P::Synth] = self.synth as f64;
+        p.apply(self.params);
+    }
 }
 
 #[cfg(test)]
