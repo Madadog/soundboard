@@ -39,7 +39,7 @@ jobs:
         run: |
           cd dist
           touch .nojekyll
-          git init -q -b gh-pages
+          git init -q -b gh-pages --object-format="$(git -C .. rev-parse --show-object-format)"
           git add -A
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -qm "Publish ${GITHUB_SHA::7}"
