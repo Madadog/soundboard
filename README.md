@@ -1,8 +1,9 @@
 # Two-Op FM Keys
 
-A touchscreen synth in a single web page: a two-operator FM synth running in an AudioWorklet,
-played from a fullscreen multitouch keyboard, with a piano roll that records and edits each
-note's own pitch bend and modulation.
+A two-operator FM synth played from a multitouch keyboard, with an arpeggiator and a piano roll
+that records and edits each note's own pitch bend and modulation. Written in Rust with
+[egui](https://github.com/emilk/egui)/eframe, it runs as a desktop app (Linux, Windows, macOS)
+and in the browser (WebAssembly).
 
 ## Features
 
@@ -12,7 +13,8 @@ note's own pitch bend and modulation.
 - **Per-finger expression:** sliding sideways can retrigger, step legato, glide (holding each
   key's pitch over its middle) or glide continuously, and notes can start in tune wherever
   the finger lands. Sliding up and down is each finger's own mod wheel, measured from the
-  touch point or the bottom of the key, per row or across the whole keyboard.
+  touch point or the bottom of the key, per row or across the whole keyboard. A mouse plays
+  as one finger, and the computer keyboard's Z and Q letter rows play two octaves.
 - **Synth:** a modulator with self-feedback into a carrier, OPL-style waveforms, an envelope
   per operator, velocity and key scaling, an LFO (five shapes, delay, key sync) and routing of
   the slide to index, vibrato, pitch, feedback, level and LFO rate. There are presets, an
@@ -20,63 +22,79 @@ note's own pitch bend and modulation.
 - **Arpeggiator:** up, down, up-down, random and as-played patterns, octaves, gate, swing and
   latch, locked to the song tempo and grid.
 - **Piano roll:** two-finger pan and pinch zoom (time and pitch separately), one-finger
-  scrolling on the ruler and keys, and double-tap to fit. Draw, Select and Bend tools. Lanes
-  edit velocity, per-note bend (±2 or ±12 semitones) and per-note mod. Recording from the touch
-  keyboard or computer keyboard keeps each finger's glides and slides as that note's curves.
-  Also: loops of 1–16 bars, snap and quantize, undo/redo, a metronome, and autosave to the
-  browser.
-- **Battery:** drawing happens only when something changes, the playhead is a compositor
-  animation, the reverb sleeps once its tail dies, and audio suspends after 30 s of quiet.
+  scrolling on the ruler and keys, double-tap to fit, and wheel scrolling (Ctrl+wheel zooms
+  time, Alt+wheel zooms pitch). Draw, Select and Bend tools. Lanes edit velocity, per-note bend
+  (±2 or ±12 semitones) and per-note mod. Recording from the touch keyboard or computer
+  keyboard keeps each finger's glides and slides as that note's curves. Also: loops of 1–16
+  bars, snap and quantize, undo/redo, a metronome, keyboard shortcuts (Space, arrows, Delete,
+  Ctrl+Z/Y/A) and autosave.
+- **Battery:** the UI repaints only when something changes, and audio stops after 30 s of quiet
+  until the next touch or key.
 
-## Build and run
+## Desktop
 
 ```sh
-python3 build.py                      # writes dist/
-python3 -m http.server -d dist 8000   # then open http://localhost:8000/
+cargo run --release
 ```
 
-`build.py` inlines the engine, presets and piano roll into `src/app.html` to make
-`dist/index.html`, a self-contained page. It also writes `dist/fm2op-worklet.js`, which the page
-loads as its AudioWorklet module when a blob URL isn't allowed. If neither loads, the page falls
-back to a data URL and then to a ScriptProcessorNode running the same engine.
-`dist/preview.html` wraps the page in a minimal document for local testing.
+On Linux the build needs the ALSA development headers (`libasound2-dev` on Debian/Ubuntu,
+`alsa-lib-devel` on Fedora). Settings and the pattern are saved in the platform's app-data
+folder.
+
+## Web
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # the wasm-bindgen version in Cargo.lock
+./scripts/build-web.sh                             # writes dist/
+python3 -m http.server -d dist 8080                # then open http://localhost:8080/
+```
+
+`dist/` is a static site: `index.html`, the wasm module and its JavaScript glue. If
+[binaryen](https://github.com/WebAssembly/binaryen)'s `wasm-opt` is installed, the script also
+shrinks the module. Browsers only allow audio after a press, so the page opens on a
+"Start audio" card. Settings and the pattern are saved in the browser's local storage, under
+the same key and format as the earlier JavaScript version, so its saved work carries over.
 
 ## Source
 
 | File | What it is |
 |---|---|
-| `src/engine.js` | `FM2OpEngine`: voices, LFO, arpeggiator, sequencer, reverb and limiter. Runs unchanged in the worklet and in the ScriptProcessor fallback. |
-| `src/processor.js` | The `AudioWorkletProcessor` wrapper around the engine. |
-| `src/presets.js` | Default patch, modulation defaults and presets. |
-| `src/app.html` | The page: keyboard layouts and gestures, controls panel, audio setup. |
-| `src/roll.js` | The piano roll editor. |
+| `src/engine.rs` | The synth engine: voices, LFO, arpeggiator, sequencer, reverb and limiter. Tests in `src/engine/tests.rs`. |
+| `src/presets.rs` | Parameters, the default patch, modulation defaults and presets. |
+| `src/audio.rs` | Audio output: a [cpal](https://github.com/RustAudio/cpal) stream on desktop, a Web Audio ScriptProcessorNode in the browser. The engine runs in the audio callback. |
+| `src/state.rs` | Settings, the song and the saved-state format, with loading that checks every value. |
+| `src/app.rs` | The app shell: window layout, input routing, start card, floating buttons, toasts and saving. |
+| `src/keyboard.rs` | Keyboard layouts, drawing and playing with fingers, mouse and computer keys. |
+| `src/panel.rs` | The controls panel: screen with oscilloscope, and the Sound, Mod, Arp and Keys pages. |
+| `src/roll.rs` | The piano roll editor, transport and recording. |
+| `src/widgets.rs`, `src/theme.rs` | Drawn controls and icons; colours (light and dark follow the system) and fonts. |
+| `src/platform.rs` | Browser hooks egui doesn't cover: telling fingers from the mouse, starting audio and full screen inside a press, keeping the screen on. |
+| `web/index.html` | The web page that hosts the canvas. |
+| `legacy/` | The earlier single-page JavaScript version and its browser tests, kept for reference (`python3 legacy/build.py` builds it into `legacy/dist/`). |
 
-The page talks to the engine with small messages, batched into one array per main-thread task:
-
-- **Patch and notes:** `p` sets parameters. `on`, `off`, `b` (bend), `x` (slide) and `n`
-  (legato) act on one note by id.
-- **Arpeggiator:** `arp` sets it up.
-- **Sequencer:** `seq`, `play`, `stop`, `tempo` and `metro`. Sequencer notes carry bend and slide
-  curves, sampled per 128-sample block for each sounding voice.
-- **From the engine:** `a1` and `a0` mark arpeggiator and sequencer notes starting and ending,
-  `pos` reports the song position and `v` the voice count.
+The UI talks to the engine through a channel: each frame's messages (parameters, notes on and
+off, bend, slide, legato, arpeggiator, sequencer and transport) go over as one batch, with
+repeated bend or slide updates for a note collapsed to the latest. The engine sends back
+arpeggiator and sequencer notes starting and ending, the song position and the voice count.
 
 ## Tests
 
 ```sh
-node test/engine_test.js        # offline engine checks (Node only)
-pip install playwright && playwright install chromium
-python3 build.py
-python3 test/ui_test.py         # keyboard: layouts, gestures, glides, arpeggiator, fallbacks
-python3 test/roll_test.py       # piano roll: editing, navigation, lanes, recording, layouts
-python3 test/touch_test.py      # multi-finger input when the browser reports only some fingers
-python3 test/perf_test.py       # idle behaviour, exact repaints, audio sleep, batching
-python3 test/perf_probe.py 4    # main-thread cost per scenario at 4x CPU throttle (a report, not a test)
+cargo test --release
 ```
 
-The browser tests drive headless Chromium with simulated multitouch. Screenshots go to
-`test/shots/`. `test/fonts_route.py` serves the page's web fonts from local stand-ins so the tests
-run offline.
+The engine tests render audio offline and check presets, the LFO, bends and legato, the
+arpeggiator and sequencer timing, the metronome, the reverb's sleep and cost, and the limiter.
+Other tests cover keyboard geometry and pitch, saved-state loading, and the piano roll's curve
+recording and editing.
+
+## Fonts
+
+The UI uses [Archivo](https://github.com/Omnibus-Type/Archivo) and
+[Share Tech Mono](https://fonts.google.com/specimen/Share+Tech+Mono), both under the SIL Open
+Font License (`assets/fonts/OFL-*.txt`). Archivo is included as three static instances cut from
+the variable font.
 
 ## License
 
