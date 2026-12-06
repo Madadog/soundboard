@@ -1,0 +1,14 @@
+[package]
+name = "fm-keys-android"
+version = "0.2.0"
+edition = "2021"
+description = "Two-Op FM Keys as an Android app: the library a NativeActivity loads."
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "fmkeys"
+crate-type = ["cdylib"]
+
+[dependencies]
+two-op-fm-keys = { path = "../.." }

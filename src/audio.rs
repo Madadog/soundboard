@@ -1,4 +1,5 @@
-//! Audio output. On desktop the engine runs in a cpal stream's callback; on the web it runs in
+//! Audio output. On desktop the engine runs in a cpal stream's callback, on Android in an AAudio
+//! stream's (`audio_android.rs`); on the web it runs in
 //! an AudioWorklet (its own wasm module, `crates/worklet`, fed message batches as bytes), or,
 //! where that is missing, in a ScriptProcessorNode on the page's thread. Messages from the UI go
 //! over in one batch per frame; events come back and are drained each frame.
@@ -202,7 +203,7 @@ impl Audio {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod backend {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -319,4 +320,8 @@ mod backend {
 
 #[cfg(target_arch = "wasm32")]
 #[path = "audio_web.rs"]
+mod backend;
+
+#[cfg(target_os = "android")]
+#[path = "audio_android.rs"]
 mod backend;

@@ -2,8 +2,8 @@
 
 A synth played from a multitouch keyboard (a two-operator FM synth or a wavetable synth), with an
 arpeggiator and a piano roll that records and edits each note's own pitch bend and modulation. Written in Rust with
-[egui](https://github.com/emilk/egui)/eframe, it runs as a desktop app (Linux, Windows, macOS)
-and in the browser (WebAssembly).
+[egui](https://github.com/emilk/egui)/eframe, it runs as a desktop app (Linux, Windows, macOS),
+as an Android app and in the browser (WebAssembly).
 
 ## Features
 
@@ -51,6 +51,26 @@ On Linux the build needs the ALSA development headers (`libasound2-dev` on Debia
 `alsa-lib-devel` on Fedora). Settings and the pattern are saved in the platform's app-data
 folder.
 
+## Android
+
+```sh
+sdkmanager "platforms;android-36" "build-tools;36.1.0" "ndk;29.0.14206865"
+rustup target add aarch64-linux-android x86_64-linux-android
+ANDROID_HOME=/path/to/sdk ./scripts/build-android.sh   # writes target/android/two-op-fm-keys.apk
+adb install -r target/android/two-op-fm-keys.apk
+```
+
+The build needs no Gradle: the script builds the native library (`crates/android`) for each ABI
+with the NDK, compiles the small Java activity in `android/src` to dex, and packs it with the
+manifest and icon using the SDK's build-tools. It needs a JDK for `javac` and `keytool`. `ABIS`
+picks the ABIs (default `arm64-v8a x86_64`). The APK is signed with `~/.android/debug.keystore`,
+made if missing; set `KEYSTORE`, `KEYSTORE_PASS` and `KEY_ALIAS` to sign with your own key. An
+installed copy only updates from an APK signed with the same key.
+
+The app runs full screen (a swipe from an edge shows the system bars for a moment) and plays
+through AAudio in low-latency mode. MIDI files are saved and opened with the system's document
+picker. Requires Android 8.0 or newer.
+
 ## Web
 
 ```sh
@@ -89,6 +109,9 @@ the same key and format as the earlier JavaScript version, so its saved work car
 | `src/roll.rs` | The piano roll editor, transport and recording. |
 | `src/widgets.rs`, `src/theme.rs` | Drawn controls and icons; colours (light and dark follow the system) and fonts. |
 | `src/platform.rs` | Browser hooks egui doesn't cover: telling fingers from the mouse, starting audio and full screen inside a press, keeping the screen on. |
+| `src/lib.rs`, `src/main.rs` | The app as a library, and the desktop and web entry points. |
+| `src/android.rs`, `src/audio_android.rs` | Android: starting inside the activity, keeping the screen on, the document pickers (through JNI), and the AAudio output. |
+| `crates/android/`, `android/` | The Android app's native library, and its manifest, icon and Java activity (`MainActivity`: full screen and the document pickers). |
 | `web/index.html` | The web page that hosts the canvas. |
 | `legacy/` | The earlier single-page JavaScript version and its browser tests, kept for reference (`python3 legacy/build.py` builds it into `legacy/dist/`). |
 

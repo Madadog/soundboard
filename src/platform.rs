@@ -164,7 +164,7 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{audio_context, coarse_pointer, fullscreen_available, install, keep_awake, last_pointer_is_touch, portrait, request_fullscreen_toggle};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod native {
     pub fn last_pointer_is_touch() -> bool {
         false
@@ -178,5 +178,19 @@ mod native {
         false
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub use native::*;
+
+/// On Android every pointer is a finger (a mouse arrives as a touch too).
+#[cfg(target_os = "android")]
+mod native {
+    pub fn last_pointer_is_touch() -> bool {
+        true
+    }
+    pub fn coarse_pointer() -> bool {
+        true
+    }
+    pub use crate::android::{keep_awake, portrait};
+}
+#[cfg(target_os = "android")]
 pub use native::*;

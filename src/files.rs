@@ -1,25 +1,40 @@
 //! Saving and opening files: the system's file dialogs on desktop; on the web, a download for
-//! saving and the browser's file picker for opening. An opened file arrives through
-//! [`take_opened`] (on the web a moment after it is picked).
+//! saving and the browser's file picker for opening; on Android, the system's document picker.
+//! Results that come later (an opened file, or on Android a save) arrive through [`take_done`].
 
 use std::sync::Mutex;
 
-pub type Opened = Result<(String, Vec<u8>), String>;
+/// The outcome of a save or an open that finished after its call returned.
+pub enum Done {
+    Opened(String, Vec<u8>),
+    /// Only Android's saves finish later.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Saved(String),
+    Failed(String),
+}
 
-static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
+static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
 
-fn put(r: Opened) {
-    if let Ok(mut o) = OPENED.lock() {
-        *o = Some(r);
+pub(crate) fn put(d: Done) {
+    if let Ok(mut q) = DONE.lock() {
+        q.push(d);
     }
 }
 
-/// A file the user opened since the last call.
-pub fn take_opened() -> Option<Opened> {
-    OPENED.lock().ok().and_then(|mut o| o.take())
+#[cfg(not(target_os = "android"))]
+fn put_opened(r: Result<(String, Vec<u8>), String>) {
+    put(match r {
+        Ok((name, bytes)) => Done::Opened(name, bytes),
+        Err(e) => Done::Failed(e),
+    });
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// The oldest outcome not yet taken.
+pub fn take_done() -> Option<Done> {
+    DONE.lock().ok().and_then(|mut q| if q.is_empty() { None } else { Some(q.remove(0)) })
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod imp {
     use super::*;
 
@@ -35,7 +50,7 @@ mod imp {
     pub fn open(kind: &str, exts: &[&str], _repaint: &egui::Context) {
         let Some(path) = rfd::FileDialog::new().add_filter(kind, exts).pick_file() else { return };
         let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        put(std::fs::read(&path).map(|b| (name, b)).map_err(|e| format!("Could not open {}: {e}", path.display())));
+        put_opened(std::fs::read(&path).map(|b| (name, b)).map_err(|e| format!("Could not open {}: {e}", path.display())));
     }
 }
 
@@ -84,7 +99,7 @@ mod imp {
             let name = file.name();
             wasm_bindgen_futures::spawn_local(async move {
                 let r = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
-                put(match r {
+                put_opened(match r {
                     Ok(buf) => Ok((name, js_sys::Uint8Array::new(&buf).to_vec())),
                     Err(_) => Err(format!("Could not read {name}.")),
                 });
@@ -93,6 +108,31 @@ mod imp {
         });
         input.set_onchange(Some(on_change.unchecked_ref()));
         input.click();
+    }
+}
+
+#[cfg(target_os = "android")]
+mod imp {
+    use super::*;
+
+    fn mime(exts: &[&str]) -> &'static str {
+        match exts.first() {
+            Some(&"mid") | Some(&"midi") => "audio/midi",
+            _ => "application/octet-stream",
+        }
+    }
+
+    /// Show the system's "save as" picker; the result arrives later as [`Done::Saved`].
+    pub fn save(name: &str, _kind: &str, exts: &[&str], bytes: &[u8]) -> Result<Option<String>, String> {
+        crate::android::save_file(name, mime(exts), bytes)?;
+        Ok(None)
+    }
+
+    /// Show the system's document picker; the file arrives later as [`Done::Opened`].
+    pub fn open(_kind: &str, exts: &[&str], _repaint: &egui::Context) {
+        if let Err(e) = crate::android::open_file(mime(exts)) {
+            put(Done::Failed(e));
+        }
     }
 }
 

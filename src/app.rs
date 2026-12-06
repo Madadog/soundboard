@@ -115,7 +115,10 @@ impl App {
             params_dirty: false,
             #[cfg(target_arch = "wasm32")]
             fullscreen_ok: platform::fullscreen_available(),
-            #[cfg(not(target_arch = "wasm32"))]
+            // The Android app always runs full screen.
+            #[cfg(target_os = "android")]
+            fullscreen_ok: false,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             fullscreen_ok: true,
             arp_flash_until: 0.0,
             scope: ScopeState::default(),
@@ -440,11 +443,12 @@ impl App {
             }
         }
 
-        // a file the user picked to open (MIDI import)
-        if let Some(r) = crate::files::take_opened() {
-            match r {
-                Ok((name, bytes)) => self.import_midi(&name, &bytes),
-                Err(e) => self.toast(&e),
+        // a file the user picked to open (MIDI import), or a save that finished later
+        while let Some(d) = crate::files::take_done() {
+            match d {
+                crate::files::Done::Opened(name, bytes) => self.import_midi(&name, &bytes),
+                crate::files::Done::Saved(name) => self.toast(&format!("Saved {name}")),
+                crate::files::Done::Failed(e) => self.toast(&e),
             }
         }
 
