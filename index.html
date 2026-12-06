@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#d4d1c9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#181614" media="(prefers-color-scheme: dark)">
+<title>Two-Op FM Keys</title>
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; background: #d4d1c9; }
+  @media (prefers-color-scheme: dark) { html, body { background: #181614; } }
+  body {
+    /* The app draws its own chassis; the safe areas only keep it clear of notches. */
+    box-sizing: border-box;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  #loading {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    font: 14px/1.4 system-ui, sans-serif; color: #6b655e; letter-spacing: .08em; text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<canvas id="app_canvas"></canvas>
+<p id="loading">Loading…</p>
+<script type="module">
+  import init from './two-op-fm-keys.js';
+  init();
+</script>
+</body>
+</html>
