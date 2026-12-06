@@ -24,15 +24,21 @@ enum Target {
 
 pub struct App {
     pub pal: Pal,
+    /// The part being edited (`edit`): its patch, preset and the other synth's preset. The other
+    /// part waits in `other_part`; [`App::set_edit`] swaps them.
     pub synth: Patch,
-    pub kb: Kb,
-    pub arp: Arp,
-    pub song: Song,
-    pub roll_ui: RollUi,
     pub preset: String,
     pub modified: bool,
     pub other_preset: String,
     pub other_modified: bool,
+    pub other_part: Part,
+    /// 0 for part A, 1 for part B.
+    pub edit: usize,
+    pub split: Split,
+    pub kb: Kb,
+    pub arp: Arp,
+    pub song: Song,
+    pub roll_ui: RollUi,
     pub tab: Tab,
 
     pub audio: Option<Audio>,
@@ -83,19 +89,24 @@ impl App {
         let portrait = platform::portrait();
         let s = Saved::load(saved_text.as_deref(), portrait);
         let kb = s.kb.clone();
+        let [a, b] = s.parts.clone();
+        let (cur, other) = if s.edit == 1 { (b, a) } else { (a, b) };
         let layout = Layout::build(&kb, 100.0, 100.0, 1);
         let dark = cc.egui_ctx.theme() == egui::Theme::Dark;
         App {
             pal: if dark { theme::DARK } else { theme::LIGHT },
-            synth: s.synth,
+            synth: cur.synth,
+            preset: cur.preset,
+            modified: cur.modified,
+            other_preset: cur.other_preset,
+            other_modified: cur.other_modified,
+            other_part: other,
+            edit: s.edit,
+            split: s.split,
             kb,
             arp: s.arp,
             song: s.song,
             roll_ui: s.roll,
-            preset: s.preset,
-            modified: s.modified,
-            other_preset: s.other_preset,
-            other_modified: s.other_modified,
             tab: s.tab,
             audio: None,
             audio_err: None,
@@ -137,16 +148,99 @@ impl App {
 
     fn saved(&self) -> Saved {
         Saved {
-            synth: self.synth,
+            parts: self.parts(),
+            edit: self.edit,
+            split: self.split,
             kb: self.kb.clone(),
             arp: self.arp,
             song: self.song.clone(),
             roll: self.roll_ui,
+            tab: self.tab,
+        }
+    }
+
+    /// The part being edited, as stored.
+    fn cur_part(&self) -> Part {
+        Part {
+            synth: self.synth,
             preset: self.preset.clone(),
             modified: self.modified,
             other_preset: self.other_preset.clone(),
             other_modified: self.other_modified,
-            tab: self.tab,
+        }
+    }
+
+    /// Parts A and B.
+    pub fn parts(&self) -> [Part; 2] {
+        let (cur, other) = (self.cur_part(), self.other_part.clone());
+        if self.edit == 1 {
+            [other, cur]
+        } else {
+            [cur, other]
+        }
+    }
+
+    /// A part's patch, whichever is being edited.
+    pub fn part_patch(&self, part: usize) -> &Patch {
+        if part == self.edit {
+            &self.synth
+        } else {
+            &self.other_part.synth
+        }
+    }
+    pub fn part_patch_mut(&mut self, part: usize) -> &mut Patch {
+        if part == self.edit {
+            &mut self.synth
+        } else {
+            &mut self.other_part.synth
+        }
+    }
+
+    /// Edit the other part: the controls then show and change it.
+    pub fn set_edit(&mut self, part: usize) {
+        let part = part.min(1);
+        if part == self.edit {
+            return;
+        }
+        let cur = self.cur_part();
+        let next = std::mem::replace(&mut self.other_part, cur);
+        self.synth = next.synth;
+        self.preset = next.preset;
+        self.modified = next.modified;
+        self.other_preset = next.other_preset;
+        self.other_modified = next.other_modified;
+        self.edit = part;
+        // In Single mode the edited part is the one that plays.
+        if self.split.mode == SplitMode::Single {
+            self.send_seq_now();
+        }
+        self.save_soon();
+    }
+
+    /// Change the split, re-sending the pattern's parts.
+    pub fn set_split(&mut self, split: Split) {
+        if split != self.split {
+            self.split = split;
+            self.send_seq_now();
+            self.save_soon();
+        }
+    }
+
+    /// Which parts play a note with this pitch, keyboard row and column.
+    pub fn route(&self, note: i32, row: Option<i32>, col: Option<i32>) -> u8 {
+        self.split.route(self.edit, note, row, col, 1 << self.edit)
+    }
+
+    /// Send both parts' patches, after copying the shared settings across.
+    fn send_patches(&mut self) {
+        for k in GLOBAL_PARAMS {
+            self.other_part.synth[k] = self.synth[k];
+        }
+        let (e, o) = (self.edit as u8, 1 - self.edit as u8);
+        let (cur, other) = (self.synth, self.other_part.synth);
+        if let Some(a) = self.audio.as_mut() {
+            a.send(Msg::Patch(e, cur));
+            a.send(Msg::Patch(o, other));
         }
     }
 
@@ -189,10 +283,10 @@ impl App {
     fn start_audio(&mut self, ctx: &egui::Context) {
         match Audio::start(ctx.clone()) {
             Ok(mut a) => {
-                a.send(Msg::Patch(self.synth));
                 a.send(Msg::Tempo(self.song.bpm as f64));
                 a.send(Msg::Metro(self.song.metro));
                 self.audio = Some(a);
+                self.send_patches();
                 self.send_arp();
                 self.send_seq_now();
                 self.audio_err = None;
@@ -236,12 +330,13 @@ impl App {
 
     fn on_engine(&mut self, ev: Ev) {
         match ev {
-            Ev::NoteStart { id, n, nid } => {
+            Ev::NoteStart { id, n, nid, parts } => {
                 self.mark_active();
                 self.vis.insert(
                     id,
                     Vis {
                         note: n,
+                        parts,
                         key: -1,
                         lid: self.layout_id,
                         t_on: now(),
@@ -254,7 +349,7 @@ impl App {
                 if nid.is_none() {
                     self.arp_flash_until = now() + 0.09;
                 }
-                self.roll_note_start(id, n, nid);
+                self.roll_note_start(id, n, nid, parts);
             }
             Ev::NoteEnd { id } => {
                 if let Some(v) = self.vis.get_mut(&id) {
@@ -562,10 +657,7 @@ impl App {
         // send what changed this frame
         if self.params_dirty {
             self.params_dirty = false;
-            let s = self.synth;
-            if let Some(a) = self.audio.as_mut() {
-                a.send(Msg::Patch(s));
-            }
+            self.send_patches();
         }
         if let Some(a) = self.audio.as_mut() {
             a.flush();

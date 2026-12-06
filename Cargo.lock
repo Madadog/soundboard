@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "fm-keys-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "two-op-fm-keys",
 ]
@@ -3046,11 +3046,11 @@ dependencies = [
 
 [[package]]
 name = "synth"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "synth-worklet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "synth",
 ]
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "two-op-fm-keys"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "android-activity",
  "android_logger",

@@ -148,6 +148,7 @@ struct Live {
     v: f64,
     b: Vec<[f64; 2]>,
     m: Vec<[f64; 2]>,
+    parts: u8,
 }
 
 pub struct RollState {
@@ -550,7 +551,17 @@ impl App {
     pub fn send_seq_now(&mut self) {
         self.roll.seq_due = None;
         self.roll.seq_last = now();
-        let notes: Vec<Arc<crate::engine::SeqNote>> = self.song.notes.iter().map(|n| Arc::new(n.clone())).collect();
+        // Each note goes with the parts the split gives it now.
+        let notes: Vec<Arc<crate::engine::SeqNote>> = self
+            .song
+            .notes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n.parts = self.split.route(self.edit, n.p, None, None, n.parts);
+                Arc::new(n)
+            })
+            .collect();
         let len = self.song_len();
         if let Some(a) = self.audio.as_mut() {
             a.send(Msg::Seq { notes, len });
@@ -582,7 +593,9 @@ impl App {
     }
 
     /* ---------- preview ---------- */
-    fn preview_note(&mut self, p: i32, v: f64, secs: f64) {
+    /// Play a note for `secs`, by the parts the split gives a pattern note of this pitch that
+    /// was made with `stored`.
+    fn preview_note(&mut self, p: i32, v: f64, secs: f64, stored: u8) {
         self.stop_preview();
         if self.audio.is_none() {
             return;
@@ -599,6 +612,7 @@ impl App {
                 b: 0.0,
                 e: 0.0,
                 direct: true,
+                parts: self.split.route(self.edit, p, None, None, stored),
             });
         }
         self.roll.pv_until = now() + secs;
@@ -606,8 +620,8 @@ impl App {
     }
     /// Audition a note while it is being placed or moved: it sounds until the finger lifts, and a
     /// quick tap still rings for the note's length (within limits).
-    fn audition(&mut self, p: i32, v: f64, beats: f64) {
-        self.preview_note(p, v, f64::INFINITY);
+    fn audition(&mut self, p: i32, v: f64, beats: f64, stored: u8) {
+        self.preview_note(p, v, f64::INFINITY, stored);
         self.roll.pv_ring = (beats * 60.0 / self.song.bpm.max(1) as f64).clamp(0.2, 0.8);
     }
     /// The finger lifted: let the audition finish ringing, then stop.
@@ -755,8 +769,8 @@ impl App {
         }
         if dp != 0 && sel.len() == 1 {
             let n = self.note(sel[0]).unwrap();
-            let (p, v) = (n.p, n.v);
-            self.preview_note(p, v, 0.26);
+            let (p, v, parts) = (n.p, n.v, n.parts);
+            self.preview_note(p, v, 0.26, parts);
         }
         self.song_changed(true);
         self.commit_undo(Some(before));
@@ -879,8 +893,8 @@ impl App {
                                 rg.p0 = self.p_at(p.y).round() as i32;
                                 rg.ns0 = n.s;
                                 rg.last_p = n.p;
-                                let (pp, v, d) = (n.p, n.v, n.d);
-                                self.audition(pp, v, d);
+                                let (pp, v, d, parts) = (n.p, n.v, n.d, n.parts);
+                                self.audition(pp, v, d, parts);
                             }
                         }
                         (Tool::Draw, None) => {
@@ -893,13 +907,14 @@ impl App {
                                 v: 0.8,
                                 b: None,
                                 m: None,
+                                parts: 1 << self.edit,
                             };
                             rg.kind = GKind::Draw;
                             rg.n = n.id;
                             rg.before = Some(before);
                             rg.prev_sel = Some(self.roll.sel.clone());
                             self.roll.sel = [n.id].into_iter().collect();
-                            self.audition(n.p, n.v, n.d);
+                            self.audition(n.p, n.v, n.d, n.parts);
                             self.song.notes.push(n);
                             self.song_changed(true);
                         }
@@ -988,8 +1003,8 @@ impl App {
                 }
                 if pitch != n.p {
                     n.p = pitch;
-                    let (v, d) = (n.v, n.d);
-                    self.audition(pitch, v, d);
+                    let (v, d, parts) = (n.v, n.d, n.parts);
+                    self.audition(pitch, v, d, parts);
                 }
                 self.song_changed(true);
             }
@@ -1020,8 +1035,8 @@ impl App {
                 if let Some(n) = self.note(rg.n) {
                     if n.p != rg.last_p {
                         rg.last_p = n.p;
-                        let (pp, v, d) = (n.p, n.v, n.d);
-                        self.audition(pp, v, d);
+                        let (pp, v, d, parts) = (n.p, n.v, n.d, n.parts);
+                        self.audition(pp, v, d, parts);
                     }
                 }
                 self.song_changed(true);
@@ -1069,7 +1084,7 @@ impl App {
             Tap::FitTime => self.fit_time(),
             Tap::Preview => {
                 let n = (self.p_at(p.y).round() as i32).clamp(0, 127);
-                self.preview_note(n, 0.8, 0.32);
+                self.preview_note(n, 0.8, 0.32, 1 << self.edit);
             }
             Tap::FitPitch => self.fit_pitch(),
         }
@@ -1414,7 +1429,7 @@ impl App {
     pub fn recording(&self) -> bool {
         self.roll.rec && self.roll.playing
     }
-    pub fn rec_note_on(&mut self, id: NoteId, p: i32, v: f64, b: f64, e: f64) {
+    pub fn rec_note_on(&mut self, id: NoteId, p: i32, v: f64, b: f64, e: f64, parts: u8) {
         if !self.recording() {
             return;
         }
@@ -1427,6 +1442,7 @@ impl App {
                 v,
                 b: vec![[0.0, b]],
                 m: vec![[0.0, e]],
+                parts,
             },
         );
         // Keep what is being recorded in view.
@@ -1489,18 +1505,19 @@ impl App {
             v: r.v,
             b: simplify_curve(&r.b, d, 0.02),
             m: simplify_curve(&r.m, d, 0.01),
+            parts: r.parts,
         });
         self.song_changed(true);
     }
     /// The engine started a sequencer (nid set) or arpeggiator note.
-    pub fn roll_note_start(&mut self, id: NoteId, n: i32, nid: Option<u64>) {
+    pub fn roll_note_start(&mut self, id: NoteId, n: i32, nid: Option<u64>, parts: u8) {
         match nid {
             Some(nid) => {
                 self.roll.playing_ids.insert(id, nid);
             }
             None => {
                 if self.arp.on {
-                    self.rec_note_on(id, n, 0.8, 0.0, 0.0);
+                    self.rec_note_on(id, n, 0.8, 0.0, 0.0, parts);
                 }
             }
         }
@@ -2210,8 +2227,16 @@ impl App {
         let y = self.y_of(n.p as f64);
         let h = r.row_h as f32;
         let in_view = !(x > r.w || x + w < r.keys_w || y > r.grid_b || y + h < r.grid_t);
+        // Notes that play part B (as the split sends them) take B's colour.
+        let part_b = self.split.route(self.edit, n.p, None, None, n.parts) == crate::engine::PART_B;
         let col = if recording {
             pal.modc
+        } else if part_b {
+            if playing {
+                theme::mix(pal.part_b, pal.ink, 0.25)
+            } else {
+                pal.part_b
+            }
         } else if playing {
             pal.glow
         } else {
@@ -2336,6 +2361,7 @@ impl App {
                     v: lv.v,
                     b: if lv.b.len() > 1 || lv.b[0][1] != 0.0 { Some(lv.b.clone()) } else { None },
                     m: if lv.m.len() > 1 || lv.m[0][1] != 0.0 { Some(lv.m.clone()) } else { None },
+                    parts: lv.parts,
                 };
                 self.draw_roll_note(&gg, &n, false, false, false, true, o);
             }

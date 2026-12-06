@@ -1,7 +1,9 @@
 //! The voice bank with a per-voice LFO, an arpeggiator and a pattern sequencer whose notes
-//! carry their own pitch-bend and slide curves. Voices play one of two synths, chosen by the
-//! patch: two-operator FM (op 2, the modulator, with 2-sample averaged self-feedback, into
-//! op 1, the carrier), or the wavetable synth in [`wt`].
+//! carry their own pitch-bend and slide curves. There are two parts, A and B, each with its own
+//! patch; every note says which parts play it (one, or both when layered), and each part's
+//! voices play one of two synths, chosen by its patch: two-operator FM (op 2, the modulator,
+//! with 2-sample averaged self-feedback, into op 1, the carrier), or the wavetable synth in
+//! [`wt`]. The voices are shared; master volume and reverb come from part A's patch.
 //! The host feeds it [`Msg`]s and drains [`Ev`]s after each render.
 
 use crate::presets::{Patch, P};
@@ -10,6 +12,13 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 pub type NoteId = i64;
+
+/// The two parts.
+pub const PARTS: usize = 2;
+/// Part masks: which parts play a note.
+pub const PART_A: u8 = 1;
+pub const PART_B: u8 = 2;
+pub const BOTH: u8 = PART_A | PART_B;
 
 /// A pattern note as the sequencer plays it. Curve times are in beats from the note start.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +30,8 @@ pub struct SeqNote {
     pub v: f64,
     pub b: Option<Vec<[f64; 2]>>,
     pub m: Option<Vec<[f64; 2]>>,
+    /// Which parts play it ([`PART_A`], [`PART_B`] or [`BOTH`]).
+    pub parts: u8,
 }
 
 /// Arpeggiator settings as the engine reads them: `div` is steps per beat, `swing` the share of
@@ -53,10 +64,10 @@ impl Default for ArpParams {
 /// Messages to the engine.
 #[derive(Clone, Debug)]
 pub enum Msg {
-    /// Set some or all parameters.
-    Params(Vec<(P, f64)>),
-    /// Replace the whole patch.
-    Patch(Patch),
+    /// Set some or all of a part's parameters (part 0 is A, 1 is B).
+    Params(u8, Vec<(P, f64)>),
+    /// Replace a part's whole patch.
+    Patch(u8, Patch),
     Arp(ArpParams),
     On {
         id: NoteId,
@@ -65,6 +76,8 @@ pub enum Msg {
         b: f64,
         e: f64,
         direct: bool,
+        /// Which parts play it: a mask of [`PART_A`] and [`PART_B`].
+        parts: u8,
     },
     Off(NoteId),
     /// Slide (expression), -1..1.
@@ -93,6 +106,8 @@ pub enum Ev {
         id: NoteId,
         n: i32,
         nid: Option<u64>,
+        /// Which parts play it.
+        parts: u8,
     },
     NoteEnd {
         id: NoteId,
@@ -106,6 +121,8 @@ pub enum Ev {
 #[derive(Clone, Default, Debug)]
 pub struct Voice {
     pub id: NoteId,
+    /// 0 for part A, 1 for part B.
+    pub part: u8,
     pub note: f64,
     pub vel: f64,
     pub active: bool,
@@ -138,6 +155,7 @@ struct Held {
     id: NoteId,
     n: f64,
     v: f64,
+    parts: u8,
     ord: u64,
     down: bool,
 }
@@ -147,7 +165,31 @@ struct Live {
     s: f64,
     end: f64,
     n: Arc<SeqNote>,
-    v: Option<usize>,
+    /// Its voice in each part.
+    v: [Option<usize>; PARTS],
+}
+
+/// What [`Engine::derive`] works out from a part's patch.
+#[derive(Clone, Default)]
+struct Derived {
+    m_ratio: f64,
+    c_ratio: f64,
+    m_ai: f64,
+    m_dc: f64,
+    m_rc: f64,
+    c_ai: f64,
+    c_dc: f64,
+    c_rc: f64,
+    idx_c: f64,
+    m_t: usize,
+    c_t: usize,
+    wtd: wt::WtDerived,
+}
+
+/// Masks to part indices.
+pub fn parts_of(mask: u8) -> impl Iterator<Item = usize> {
+    let mask = if mask & BOTH == 0 { PART_A } else { mask & BOTH };
+    (0..PARTS).filter(move |i| mask & (1 << i) != 0)
 }
 
 struct Seq {
@@ -167,7 +209,8 @@ pub struct Engine {
     tabs: Vec<Vec<f32>>,
     pub voices: Vec<Voice>,
     age: u64,
-    pub p: Patch,
+    /// Each part's patch.
+    pub p: [Patch; PARTS],
     pub a: ArpParams,
     held: Vec<Held>,
     ord: u64,
@@ -185,7 +228,8 @@ pub struct Engine {
     clk_f: f64,
     clk_ph: f64,
     clk_decay: f64,
-    gph: f64,
+    /// Each part's free-running LFO phase, for voices without key sync.
+    gph: [f64; PARTS],
     dc_x: f64,
     dc_y: f64,
     dc_r: f64,
@@ -209,19 +253,7 @@ pub struct Engine {
     ap_p2: usize,
     pub rv_idle: bool,
     rv_quiet: u32,
-    // derived
-    m_ratio: f64,
-    c_ratio: f64,
-    m_ai: f64,
-    m_dc: f64,
-    m_rc: f64,
-    c_ai: f64,
-    c_dc: f64,
-    c_rc: f64,
-    idx_c: f64,
-    m_t: usize,
-    c_t: usize,
-    wtd: wt::WtDerived,
+    d: [Derived; PARTS],
     wtabs: Option<&'static Tables>,
     rng: u64,
     /// Events since the host last drained them.
@@ -340,7 +372,7 @@ impl Engine {
                 max_voices.max(1)
             ],
             age: 0,
-            p: Patch::engine_initial(),
+            p: [Patch::engine_initial(); PARTS],
             a: ArpParams {
                 on: false,
                 pat: 0,
@@ -374,7 +406,7 @@ impl Engine {
             clk_f: 1000.0,
             clk_ph: 0.0,
             clk_decay: (-1.0 / (0.018 * sr)).exp(),
-            gph: 0.0,
+            gph: [0.0; PARTS],
             dc_x: 0.0,
             dc_y: 0.0,
             dc_r: 1.0 - (2.0 * PI * 6.0) / sr,
@@ -397,23 +429,14 @@ impl Engine {
             ap_p2: 0,
             rv_idle: true,
             rv_quiet: 0,
-            m_ratio: 1.0,
-            c_ratio: 1.0,
-            m_ai: 0.0,
-            m_dc: 0.0,
-            m_rc: 0.0,
-            c_ai: 0.0,
-            c_dc: 0.0,
-            c_rc: 0.0,
-            idx_c: 0.0,
-            m_t: 0,
-            c_t: 0,
-            wtd: wt::WtDerived::default(),
+            d: Default::default(),
             wtabs: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             events: Vec::with_capacity(64),
         };
-        e.derive();
+        for i in 0..PARTS {
+            e.derive(i);
+        }
         e
     }
 
@@ -437,53 +460,57 @@ impl Engine {
         self.ap_b2.fill(0.0);
     }
 
-    fn derive(&mut self) {
-        let p = &self.p;
+    fn derive(&mut self, part: usize) {
+        let p = &self.p[part];
         let sr = self.sr;
+        let mut d = Derived::default();
         let ratio = |c: f64, f: f64| (if c <= 0.0 { 0.5 } else { c }) * (1.0 + f / 100.0);
         // Attack is a linear ramp; decay and release are exponential, with the
         // time given as the time to fall 60 dB (T60).
         let inc = |t: f64| 1.0 / (t.max(0.0005) * sr).max(1.0);
         let coef = |t: f64| 1.0 - (-6.907755 / (t * sr).max(1.0)).exp();
-        self.m_ratio = ratio(p[P::MCoarse], p[P::MFine]);
-        self.c_ratio = ratio(p[P::CCoarse], p[P::CFine]);
-        self.m_ai = inc(p[P::MA]);
-        self.m_dc = coef(p[P::MD]);
-        self.m_rc = coef(p[P::MR]);
-        self.c_ai = inc(p[P::CA]);
-        self.c_dc = coef(p[P::CD]);
-        self.c_rc = coef(p[P::CR]);
-        self.idx_c = p[P::MIndex] / (2.0 * PI); // radians -> cycles
+        d.m_ratio = ratio(p[P::MCoarse], p[P::MFine]);
+        d.c_ratio = ratio(p[P::CCoarse], p[P::CFine]);
+        d.m_ai = inc(p[P::MA]);
+        d.m_dc = coef(p[P::MD]);
+        d.m_rc = coef(p[P::MR]);
+        d.c_ai = inc(p[P::CA]);
+        d.c_dc = coef(p[P::CD]);
+        d.c_rc = coef(p[P::CR]);
+        d.idx_c = p[P::MIndex] / (2.0 * PI); // radians -> cycles
         let w = |v: f64| if (0.0..4.0).contains(&v) { v as usize } else { 0 };
-        self.m_t = w(p[P::MWave]);
-        self.c_t = w(p[P::CWave]);
-        self.wtd = wt::WtDerived::new(p, sr);
-        if self.wtd.on && self.wtabs.is_none() {
+        d.m_t = w(p[P::MWave]);
+        d.c_t = w(p[P::CWave]);
+        d.wtd = wt::WtDerived::new(p, sr);
+        if d.wtd.on && self.wtabs.is_none() {
             self.wtabs = Some(crate::wavetable::tables());
         }
+        self.d[part] = d;
     }
 
-    /// Whether the wavetable synth is playing.
-    pub fn wavetable(&self) -> bool {
-        self.wtd.on
+    /// Whether a part plays the wavetable synth.
+    pub fn wavetable(&self, part: usize) -> bool {
+        self.d[part.min(PARTS - 1)].wtd.on
     }
 
     pub fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Params(pairs) => {
+            Msg::Params(part, pairs) => {
+                let part = (part as usize).min(PARTS - 1);
                 for (k, v) in pairs {
                     if v.is_finite() {
-                        self.p[k] = v;
+                        self.p[part][k] = v;
                     }
                 }
-                self.derive();
+                self.derive(part);
             }
-            Msg::Patch(p) => {
-                self.p = p;
-                self.derive();
+            Msg::Patch(part, p) => {
+                let part = (part as usize).min(PARTS - 1);
+                self.p[part] = p;
+                self.derive(part);
             }
             Msg::Arp(a) => self.set_arp(a),
-            Msg::On { id, n, v, b, e, direct } => self.note_on(id, n as f64, v, b, e, direct),
+            Msg::On { id, n, v, b, e, direct, parts } => self.note_on(id, n as f64, v, b, e, direct, parts),
             Msg::Off(id) => self.note_off(id),
             Msg::Expr(id, e) => self.expr(id, e),
             Msg::Bend(id, b) => self.bend(id, b),
@@ -530,7 +557,8 @@ impl Engine {
         v.idx_s = (1.0 - p[P::MVel] * (1.0 - v.vel)) * ks;
     }
 
-    fn note_on(&mut self, id: NoteId, note: f64, vel: f64, bend: f64, ex: f64, direct: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn note_on(&mut self, id: NoteId, note: f64, vel: f64, bend: f64, ex: f64, direct: bool, parts: u8) {
         if self.a.on && !direct {
             // A new key after a latched chord has been let go replaces that chord.
             if !self.held.is_empty() && self.held.iter().all(|h| !h.down) {
@@ -549,17 +577,27 @@ impl Engine {
                 id,
                 n: note,
                 v: vel,
+                parts,
                 ord: self.ord,
                 down: true,
             });
             self.arp_ex = ex;
             return;
         }
-        self.voice_on(id, note, vel, bend, ex);
+        self.voices_on(id, note, vel, bend, ex, parts);
     }
 
-    fn voice_on(&mut self, id: NoteId, note: f64, vel: f64, bend: f64, ex: f64) -> usize {
-        let vi = match self.voices.iter().position(|u| u.active && u.id == id) {
+    /// Start the note in each part of `parts`; its voice in each part.
+    fn voices_on(&mut self, id: NoteId, note: f64, vel: f64, bend: f64, ex: f64, parts: u8) -> [Option<usize>; PARTS] {
+        let mut out = [None; PARTS];
+        for part in parts_of(parts) {
+            out[part] = Some(self.voice_on(id, note, vel, bend, ex, part));
+        }
+        out
+    }
+
+    fn voice_on(&mut self, id: NoteId, note: f64, vel: f64, bend: f64, ex: f64, part: usize) -> usize {
+        let vi = match self.voices.iter().position(|u| u.active && u.id == id && u.part as usize == part) {
             Some(i) => i,
             None => self.alloc(),
         };
@@ -567,12 +605,14 @@ impl Engine {
         let age = self.age;
         let sh = self.random() * 2.0 - 1.0;
         let seed = self.rng;
-        let (idx_c, gph) = (self.idx_c, self.gph);
-        let p = self.p;
+        let (idx_c, gph) = (self.d[part].idx_c, self.gph[part]);
+        let p = self.p[part];
+        let wtd_on = self.d[part].wtd.on;
         let v = &mut self.voices[vi];
         // Restart phases only from silence, so stolen voices don't click.
         let fresh = !v.active || v.a_l < 1e-3;
         v.id = id;
+        v.part = part as u8;
         v.note = note;
         v.active = true;
         v.gate = true;
@@ -584,7 +624,7 @@ impl Engine {
             v.y2 = 0.0;
             v.a_l = 0.0;
             v.m_l = 0.0;
-            self.wtd.start(&mut v.wt, seed);
+            self.d[part].wtd.start(&mut v.wt, seed);
         }
         v.a_s = 1;
         v.m_s = 1;
@@ -592,12 +632,12 @@ impl Engine {
         if vel.is_nan() {
             v.vel = 0.0;
         }
-        v.amp = if self.wtd.on {
+        v.amp = if wtd_on {
             0.16 * (1.0 - p[P::AVel] * (1.0 - v.vel))
         } else {
             0.2 * (1.0 - p[P::CVel] * (1.0 - v.vel))
         };
-        v.gain = v.amp;
+        v.gain = v.amp * p[P::Lvl].clamp(0.0, 2.0);
         Self::scale_index(&p, v);
         v.ex = ex;
         v.ex_t = ex;
@@ -667,11 +707,10 @@ impl Engine {
                 h.n = n;
             }
         }
-        let p = self.p;
         for v in self.voices.iter_mut() {
             if v.active && v.id == id {
                 v.note = n;
-                Self::scale_index(&p, v);
+                Self::scale_index(&self.p[v.part as usize], v);
             }
         }
     }
@@ -738,7 +777,8 @@ impl Engine {
         self.arp_off = -1.0;
     }
 
-    fn arp_list(&self) -> Vec<(f64, f64)> {
+    /// The arpeggio's notes: pitch, velocity and parts.
+    fn arp_list(&self) -> Vec<(f64, f64, u8)> {
         let mut hs: Vec<&Held> = self.held.iter().collect();
         if self.a.pat == 4 {
             hs.sort_by_key(|h| h.ord);
@@ -756,13 +796,13 @@ impl Engine {
         let mut out = Vec::with_capacity(base.len() * oc as usize);
         for o in 0..oc {
             for b in &base {
-                out.push((b.n + 12.0 * o as f64, b.v));
+                out.push((b.n + 12.0 * o as f64, b.v, b.parts));
             }
         }
         out
     }
 
-    fn arp_pick(&mut self, list: &[(f64, f64)]) -> (f64, f64) {
+    fn arp_pick(&mut self, list: &[(f64, f64, u8)]) -> (f64, f64, u8) {
         let n = list.len();
         let s = self.arp_n as usize;
         if n == 1 {
@@ -808,13 +848,13 @@ impl Engine {
             self.arp_seq += 1;
             let id = -self.arp_seq;
             let ex = self.arp_ex;
-            self.voice_on(id, pick.0, pick.1, 0.0, ex);
+            self.voices_on(id, pick.0, pick.1, 0.0, ex, pick.2);
             self.arp_vid = id;
             let gate = a.gate.clamp(0.05, 1.0);
             self.arp_off = (step * gate).max(64.0);
             self.arp_t += step;
             self.arp_n += 1;
-            self.events.push(Ev::NoteStart { id, n: pick.0 as i32, nid: None });
+            self.events.push(Ev::NoteStart { id, n: pick.0 as i32, nid: None, parts: pick.2 });
         }
         if !self.held.is_empty() {
             self.arp_t -= lenf;
@@ -885,10 +925,10 @@ impl Engine {
     fn seq_start(&mut self, n: Arc<SeqNote>) {
         self.sq.n += 1;
         let id = 0x4000_0000 + (self.sq.n % 0x3fff_ffff) as i64;
-        let vi = self.voice_on(id, n.p as f64, n.v, curve_opt(&n.b, 0.0), curve_opt(&n.m, 0.0));
+        let vi = self.voices_on(id, n.p as f64, n.v, curve_opt(&n.b, 0.0), curve_opt(&n.m, 0.0), n.parts);
         let end = (n.s + n.d).min(self.sq.len);
-        self.events.push(Ev::NoteStart { id, n: n.p, nid: Some(n.id) });
-        self.sq.live.push(Live { id, s: n.s, end, n, v: Some(vi) });
+        self.events.push(Ev::NoteStart { id, n: n.p, nid: Some(n.id), parts: n.parts });
+        self.sq.live.push(Live { id, s: n.s, end, n, v: vi });
     }
 
     // Notes whose start falls in [lo, hi), found by binary search over the sorted list.
@@ -946,17 +986,18 @@ impl Engine {
         }
         let now = if b >= a { a } else { 0.0 };
         for sv in &self.sq.live {
-            let Some(vi) = sv.v else { continue };
-            let v = &mut self.voices[vi];
-            if !v.active || v.id != sv.id {
-                continue;
-            }
-            let rel = now - sv.s;
-            if let Some(c) = &sv.n.b {
-                v.bend_t = curve(c, rel);
-            }
-            if let Some(c) = &sv.n.m {
-                v.ex_t = curve(c, rel);
+            for vi in sv.v.iter().flatten() {
+                let v = &mut self.voices[*vi];
+                if !v.active || v.id != sv.id {
+                    continue;
+                }
+                let rel = now - sv.s;
+                if let Some(c) = &sv.n.b {
+                    v.bend_t = curve(c, rel);
+                }
+                if let Some(c) = &sv.n.m {
+                    v.ex_t = curve(c, rel);
+                }
             }
         }
         self.sq.pos = b;
@@ -983,19 +1024,12 @@ impl Engine {
         r.fill(0.0);
         self.arp_tick(len);
         self.seq_tick(len);
-        let p = self.p;
         let sr = self.sr;
         let dt = len as f64 / sr;
-        let (m_ai, m_dc, m_rc, m_sus) = (self.m_ai, self.m_dc, self.m_rc, p[P::MS]);
-        let (c_ai, c_dc, c_rc, c_sus) = (self.c_ai, self.c_dc, self.c_rc, p[P::CS]);
-        let delay = p[P::LDelay] * sr;
-        let l_rate = p[P::LRate];
-        self.gph += l_rate * dt;
-        self.gph -= self.gph.floor();
-        let lwave = p[P::LWave] as i32;
-        let (s_rate, s_vib, s_pitch, s_index, s_amp, s_fb) = (p[P::SRate], p[P::SVib], p[P::SPitch], p[P::SIndex], p[P::SAmp], p[P::SFb]);
-        let (l_pitch, l_index, l_amp, m_fb, tune) = (p[P::LPitch], p[P::LIndex], p[P::LAmp], p[P::MFb], p[P::Tune]);
-        let (m_ratio, c_ratio, idx_c) = (self.m_ratio, self.c_ratio, self.idx_c);
+        for (g, p) in self.gph.iter_mut().zip(&self.p) {
+            *g += p[P::LRate] * dt;
+            *g -= g.floor();
+        }
         let mut sounding = false;
         let nf = N as f64;
         for vi in 0..self.voices.len() {
@@ -1003,6 +1037,19 @@ impl Engine {
                 continue;
             }
             sounding = true;
+            // The voice's part: its patch and what was derived from it.
+            let pi = (self.voices[vi].part as usize).min(PARTS - 1);
+            let p = self.p[pi];
+            let d = &self.d[pi];
+            let lvl = p[P::Lvl].clamp(0.0, 2.0);
+            let (m_ai, m_dc, m_rc, m_sus) = (d.m_ai, d.m_dc, d.m_rc, p[P::MS]);
+            let (c_ai, c_dc, c_rc, c_sus) = (d.c_ai, d.c_dc, d.c_rc, p[P::CS]);
+            let delay = p[P::LDelay] * sr;
+            let l_rate = p[P::LRate];
+            let lwave = p[P::LWave] as i32;
+            let (s_rate, s_vib, s_pitch, s_index, s_amp, s_fb) = (p[P::SRate], p[P::SVib], p[P::SPitch], p[P::SIndex], p[P::SAmp], p[P::SFb]);
+            let (l_pitch, l_index, l_amp, m_fb, tune) = (p[P::LPitch], p[P::LIndex], p[P::LAmp], p[P::MFb], p[P::Tune]);
+            let (m_ratio, c_ratio, idx_c, m_t, c_t, wt_on) = (d.m_ratio, d.c_ratio, d.idx_c, d.m_t, d.c_t, d.wtd.on);
             let wrap_sh = {
                 let v = &mut self.voices[vi];
                 // Per-block control: smoothed slide and bend, LFO, then pitch, index, level and feedback.
@@ -1021,8 +1068,8 @@ impl Engine {
                 let r = self.random() * 2.0 - 1.0;
                 self.voices[vi].sh = r;
             }
-            let mt = &self.tabs[self.m_t];
-            let ct = &self.tabs[self.c_t];
+            let mt = &self.tabs[m_t];
+            let ct = &self.tabs[c_t];
             let v = &mut self.voices[vi];
             let s = v.ex;
             let sp = if s > 0.0 { s } else { 0.0 };
@@ -1038,20 +1085,20 @@ impl Engine {
             };
             v.t += len as f64;
             let semis = v.note + v.bend + s_pitch * s + ((l_pitch * fade + s_vib * sp) * lfo) / 100.0;
-            if let (true, Some(tabs)) = (self.wtd.on, self.wtabs) {
+            if let (true, Some(tabs)) = (wt_on, self.wtabs) {
                 let am = (1.0 + s_amp * s).max(0.0) * (1.0 - l_amp * fade * (0.5 - 0.5 * lfo));
                 let ctl = wt::Ctl {
                     semis,
                     tune,
                     s,
                     lfo: lfo * fade,
-                    gain: v.amp * am,
+                    gain: v.amp * am * lvl,
                     s_cut: p[P::SCut],
                     s_pos: p[P::SPos],
                     l_cut: p[P::LCut],
                     l_pos: p[P::LPos],
                 };
-                wt::voice_block(v, &self.wtd, tabs, l, r, &ctl, sr);
+                wt::voice_block(v, &self.d[pi].wtd, tabs, l, r, &ctl, sr);
                 continue;
             }
             let f = tune * 2f64.powf((semis - 69.0) / 12.0);
@@ -1068,7 +1115,7 @@ impl Engine {
             }
             am *= 1.0 - l_amp * fade * (0.5 - 0.5 * lfo);
             let mut g = v.gain;
-            let g_t = v.amp * am;
+            let g_t = v.amp * am * lvl;
             let d_g = (g_t - g) / len as f64;
             v.gain = g_t;
             let fb_a = (m_fb + s_fb * s).clamp(0.0, 1.0);
@@ -1156,7 +1203,7 @@ impl Engine {
             rbuf.fill(0.0);
             return;
         }
-        let p = self.p;
+        let p = self.p[0];
         let sr = self.sr;
         let rr = self.dc_r;
         let (mut dx, mut dy, mut cph) = (self.dc_x, self.dc_y, self.clk_ph);

@@ -1,7 +1,7 @@
 //! Persisted settings and the song, with the same JSON shape (and the same forgiving
 //! sanitizing) as the web version's saved state.
 
-use crate::engine::SeqNote;
+use crate::engine::{SeqNote, BOTH, PART_A, PART_B};
 use crate::presets::{self, Patch, P};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -267,8 +267,12 @@ pub fn spec_of(p: P) -> Spec {
             snap: 0.1,
             ..spec("A4 pitch", Lin, 415.0, 466.0, fmt_tune)
         },
+        Lvl => spec("Level", Pow(2), 0.0, 1.0, fmt_db),
     }
 }
+
+/// Settings shared by both parts; each part's patch carries a copy, kept the same.
+pub const GLOBAL_PARAMS: [P; 3] = [P::Vol, P::Rev, P::Tune];
 
 impl Spec {
     /// Slider positions: integers for Int, otherwise 0..1000.
@@ -625,6 +629,7 @@ pub fn example_notes() -> Vec<Note> {
         v,
         b,
         m,
+        parts: PART_A,
     };
     let mut out = Vec::new();
     for (s, ps) in [
@@ -685,10 +690,15 @@ fn sanitize_note(n: &Value) -> Option<Note> {
         v: num(o.get("v")).map_or(0.8, |v| v.clamp(0.05, 1.0)),
         b: sanitize_curve(o.get("b"), 48.0),
         m: sanitize_curve(o.get("m"), 1.0),
+        parts: num(o.get("parts")).map_or(PART_A, |v| (v as u8).clamp(PART_A, BOTH)),
     })
 }
 pub fn note_to_json(n: &Note) -> Value {
-    json!({ "id": n.id, "s": n.s, "d": n.d, "p": n.p, "v": n.v, "b": n.b, "m": n.m })
+    let mut v = json!({ "id": n.id, "s": n.s, "d": n.d, "p": n.p, "v": n.v, "b": n.b, "m": n.m });
+    if n.parts != PART_A {
+        v["parts"] = json!(n.parts);
+    }
+    v
 }
 pub fn notes_to_json(notes: &[Note]) -> String {
     Value::Array(notes.iter().map(note_to_json).collect()).to_string()
@@ -815,26 +825,27 @@ impl Tab {
     }
 }
 
-/// Everything that is saved between sessions.
-pub struct Saved {
+/* ---------------- parts ---------------- */
+/// One part: its patch, the preset it came from, and the other synth's preset kept for
+/// switching back.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Part {
     pub synth: Patch,
-    pub kb: Kb,
-    pub arp: Arp,
-    pub song: Song,
-    pub roll: RollUi,
     pub preset: String,
     pub modified: bool,
-    /// The other synth's preset name and whether it was changed, kept for switching back.
     pub other_preset: String,
     pub other_modified: bool,
-    pub tab: Tab,
 }
 
-impl Saved {
-    pub fn load(text: Option<&str>, portrait: bool) -> Saved {
-        let v: Option<Value> = text.and_then(|t| serde_json::from_str(t).ok()).filter(|v: &Value| v.get("v") == Some(&json!(1)));
-        let g = |k: &str| v.as_ref().and_then(|v| v.get(k));
-        let synth = patch_from_json(g("synth"));
+impl Part {
+    /// A part reading `synth`, `preset`, `modified`, `otherPreset` and `otherModified` from `o`
+    /// (part A keeps them at the top level, as before parts existed).
+    fn from_json(o: Option<&Value>, default_preset: &str) -> Part {
+        let g = |k: &str| o.and_then(|o| o.get(k));
+        let synth = match g("synth") {
+            Some(s) => patch_from_json(Some(s)),
+            None => presets::patch_for(default_preset),
+        };
         let wt = synth[P::Synth] >= 0.5;
         let named = |k: &str, wt: bool| {
             g(k).and_then(|p| p.as_str())
@@ -842,16 +853,144 @@ impl Saved {
                 .unwrap_or(if wt { "Supersaw" } else { "E-Piano" })
                 .to_string()
         };
-        Saved {
-            preset: named("preset", wt),
+        Part {
+            preset: if g("synth").is_none() { default_preset.to_string() } else { named("preset", wt) },
             other_preset: named("otherPreset", !wt),
+            modified: g("modified").and_then(|m| m.as_bool()).unwrap_or(false),
             other_modified: g("otherModified").and_then(|m| m.as_bool()).unwrap_or(false),
             synth,
+        }
+    }
+    fn write(&self, m: &mut Value) {
+        m["synth"] = patch_to_json(&self.synth);
+        m["preset"] = json!(self.preset);
+        m["modified"] = json!(self.modified);
+        m["otherPreset"] = json!(self.other_preset);
+        m["otherModified"] = json!(self.other_modified);
+    }
+}
+
+/// How notes are shared between the parts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitMode {
+    /// Only the part being edited plays.
+    Single,
+    /// Both parts play every note.
+    Layer,
+    /// Notes from the split note up play part B.
+    Key,
+    /// Rows from the split row up play part B (piano rows, grid and hex rows).
+    Row,
+    /// Columns from the split column rightwards play part B.
+    Col,
+}
+pub const SPLIT_MODES: [(SplitMode, &str); 5] = [
+    (SplitMode::Single, "Single"),
+    (SplitMode::Layer, "Layer"),
+    (SplitMode::Key, "Key"),
+    (SplitMode::Row, "Row"),
+    (SplitMode::Col, "Column"),
+];
+impl SplitMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            SplitMode::Single => "single",
+            SplitMode::Layer => "layer",
+            SplitMode::Key => "key",
+            SplitMode::Row => "row",
+            SplitMode::Col => "col",
+        }
+    }
+}
+
+/// The split: its mode, the first note, row and column of the upper (right) side, and whether
+/// part A takes that side instead of B.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Split {
+    pub mode: SplitMode,
+    pub key: i32,
+    pub row: i32,
+    pub col: i32,
+    pub swap: bool,
+}
+impl Default for Split {
+    fn default() -> Self {
+        Split {
+            mode: SplitMode::Single,
+            key: 60,
+            row: 1,
+            col: 4,
+            swap: false,
+        }
+    }
+}
+pub const SPLIT_ROWS: (i32, i32) = (1, 11);
+pub const SPLIT_COLS: (i32, i32) = (1, 47);
+impl Split {
+    /// The part mask for a note with this pitch, row and column, played while `edit` is the part
+    /// being edited. Without a row or column (computer keys, the roll), those modes use `stored`.
+    pub fn route(&self, edit: usize, note: i32, row: Option<i32>, col: Option<i32>, stored: u8) -> u8 {
+        let side = |upper: bool| if upper != self.swap { PART_B } else { PART_A };
+        match self.mode {
+            SplitMode::Single => 1 << edit.min(1),
+            SplitMode::Layer => BOTH,
+            SplitMode::Key => side(note >= self.key),
+            SplitMode::Row => row.map_or(stored, |r| side(r >= self.row)),
+            SplitMode::Col => col.map_or(stored, |c| side(c >= self.col)),
+        }
+    }
+    pub fn to_json(&self) -> Value {
+        json!({ "mode": self.mode.key(), "key": self.key, "row": self.row, "col": self.col, "swap": self.swap })
+    }
+    pub fn from_json(s: Option<&Value>) -> Split {
+        let d = Split::default();
+        let o = s.and_then(|s| s.as_object());
+        let g = |k: &str| o.and_then(|o| o.get(k));
+        Split {
+            mode: SPLIT_MODES
+                .iter()
+                .find(|m| g("mode").and_then(|v| v.as_str()) == Some(m.0.key()))
+                .map_or(d.mode, |m| m.0),
+            key: int_in(g("key"), (0, 127), d.key),
+            row: int_in(g("row"), SPLIT_ROWS, d.row),
+            col: int_in(g("col"), SPLIT_COLS, d.col),
+            swap: bool_in(g("swap"), d.swap),
+        }
+    }
+}
+
+/// Everything that is saved between sessions.
+pub struct Saved {
+    /// Parts A and B.
+    pub parts: [Part; 2],
+    /// The part the controls edit.
+    pub edit: usize,
+    pub split: Split,
+    pub kb: Kb,
+    pub arp: Arp,
+    pub song: Song,
+    pub roll: RollUi,
+    pub tab: Tab,
+}
+
+impl Saved {
+    pub fn load(text: Option<&str>, portrait: bool) -> Saved {
+        let v: Option<Value> = text.and_then(|t| serde_json::from_str(t).ok()).filter(|v: &Value| v.get("v") == Some(&json!(1)));
+        let g = |k: &str| v.as_ref().and_then(|v| v.get(k));
+        let a = Part::from_json(v.as_ref(), "E-Piano");
+        let mut b = Part::from_json(g("partB"), "PWM Strings");
+        // The shared settings follow part A.
+        for k in GLOBAL_PARAMS {
+            b.synth[k] = a.synth[k];
+        }
+        Saved {
+            parts: [a, b],
+            edit: if g("edit").and_then(|e| e.as_u64()) == Some(1) { 1 } else { 0 },
+            split: Split::from_json(g("split")),
             kb: Kb::from_json(g("kb"), portrait),
             arp: Arp::from_json(g("arp")),
             song: Song::from_json(g("song"), g("arp").and_then(|a| a.get("bpm"))),
             roll: RollUi::from_json(g("roll")),
-            modified: g("modified").and_then(|m| m.as_bool()).unwrap_or(false),
             tab: match g("tab").and_then(|t| t.as_str()) {
                 Some("mod") => Tab::Mod,
                 Some("arp") => Tab::Arp,
@@ -861,20 +1000,20 @@ impl Saved {
         }
     }
     pub fn to_json(&self) -> String {
-        json!({
+        let mut v = json!({
             "v": 1,
-            "synth": patch_to_json(&self.synth),
             "kb": self.kb.to_json(),
             "arp": self.arp.to_json(),
             "song": self.song.to_json(),
             "roll": self.roll.to_json(),
-            "preset": self.preset,
-            "modified": self.modified,
-            "otherPreset": self.other_preset,
-            "otherModified": self.other_modified,
             "tab": self.tab.key(),
-        })
-        .to_string()
+            "edit": self.edit,
+            "split": self.split.to_json(),
+            "partB": {},
+        });
+        self.parts[0].write(&mut v);
+        self.parts[1].write(&mut v["partB"]);
+        v.to_string()
     }
 }
 
@@ -885,10 +1024,13 @@ mod tests {
     #[test]
     fn defaults_without_saved_state() {
         let s = Saved::load(None, false);
-        assert_eq!(s.preset, "E-Piano");
+        assert_eq!(s.parts[0].preset, "E-Piano");
+        assert_eq!(s.parts[1].preset, "PWM Strings");
+        assert_eq!(s.parts[1].synth[P::Synth], 1.0);
+        assert_eq!(s.split.mode, SplitMode::Single);
         assert!(s.song.example && !s.song.notes.is_empty());
         assert_eq!(s.kb.piano.rows, 2);
-        assert_eq!(s.synth[P::MIndex], 1.9);
+        assert_eq!(s.parts[0].synth[P::MIndex], 1.9);
     }
 
     #[test]
@@ -901,6 +1043,11 @@ mod tests {
         s.song.example = false;
         s.roll.tool = Tool::Bend;
         s.tab = Tab::Keys;
+        s.edit = 1;
+        s.split = Split { mode: SplitMode::Col, key: 55, row: 2, col: 6, swap: true };
+        s.parts[1].synth[P::W1Pos] = 0.3;
+        s.parts[1].modified = true;
+        s.song.notes[3].parts = PART_B;
         let t = s.to_json();
         let r = Saved::load(Some(&t), false);
         assert_eq!(r.kb, s.kb);
@@ -910,6 +1057,46 @@ mod tests {
         assert_eq!(r.song.notes[20].b, s.song.notes[20].b);
         assert_eq!(r.roll, s.roll);
         assert_eq!(r.tab, Tab::Keys);
+        assert_eq!(r.edit, 1);
+        assert_eq!(r.split, s.split);
+        assert_eq!(r.parts, s.parts);
+        assert_eq!(r.song.notes[3].parts, PART_B);
+        assert_eq!(r.song.notes[4].parts, PART_A);
+    }
+
+    #[test]
+    fn older_saves_become_part_a() {
+        // Saved before parts existed: the patch and presets are part A's.
+        let t = r#"{"v":1,"synth":{"synth":1,"w1Pos":0.4,"vol":0.5},"preset":"Acid Bass","modified":true,"otherPreset":"Bells"}"#;
+        let s = Saved::load(Some(t), false);
+        assert_eq!(s.parts[0].preset, "Acid Bass");
+        assert!(s.parts[0].modified);
+        assert_eq!(s.parts[0].synth[P::W1Pos], 0.4);
+        assert_eq!(s.parts[1].preset, "PWM Strings");
+        // Shared settings follow part A.
+        assert_eq!(s.parts[1].synth[P::Vol], 0.5);
+        assert_eq!(s.edit, 0);
+    }
+
+    #[test]
+    fn split_routes_notes() {
+        let mut sp = Split { mode: SplitMode::Key, key: 60, ..Default::default() };
+        assert_eq!(sp.route(0, 59, None, None, PART_A), PART_A);
+        assert_eq!(sp.route(0, 60, None, None, PART_A), PART_B);
+        sp.swap = true;
+        assert_eq!(sp.route(0, 60, None, None, PART_A), PART_A);
+        sp = Split { mode: SplitMode::Row, row: 1, ..Default::default() };
+        assert_eq!(sp.route(0, 60, Some(0), None, PART_A), PART_A);
+        assert_eq!(sp.route(0, 60, Some(2), None, PART_A), PART_B);
+        // Without a row (the roll), the note's own part.
+        assert_eq!(sp.route(0, 60, None, None, PART_B), PART_B);
+        sp.mode = SplitMode::Col;
+        assert_eq!(sp.route(0, 60, Some(0), Some(3), PART_A), PART_A);
+        assert_eq!(sp.route(0, 60, Some(0), Some(4), PART_A), PART_B);
+        sp.mode = SplitMode::Single;
+        assert_eq!(sp.route(1, 60, None, None, PART_A), PART_B);
+        sp.mode = SplitMode::Layer;
+        assert_eq!(sp.route(0, 60, None, None, PART_A), BOTH);
     }
 
     #[test]
@@ -927,7 +1114,7 @@ mod tests {
         assert_eq!(s.song.notes.len(), 1);
         assert_eq!(s.song.notes[0].p, 127);
         assert_eq!(s.song.notes[0].b, Some(vec![[0.0, 48.0]]));
-        assert_eq!(s.synth[P::MIndex], 12.0);
+        assert_eq!(s.parts[0].synth[P::MIndex], 12.0);
     }
 
     #[test]

@@ -41,6 +41,8 @@ params! {
     AA = "aA", AD = "aD", AS = "aS", AR = "aR", AVel = "aVel",
     // Wavetable-only slide and LFO destinations.
     SCut = "sCut", SPos = "sPos", LCut = "lCut", LPos = "lPos",
+    // The part's level in the mix (both parts' patches have one).
+    Lvl = "lvl",
 }
 
 pub const NPARAMS: usize = P::ALL.len();
@@ -118,6 +120,7 @@ impl Patch {
             (Tune, 440.0),
             (Vol, 0.8),
             (Rev, 0.2),
+            (Lvl, 1.0),
         ]);
         p.apply(WT_BASE);
         p.apply(&[(SCut, 0.0), (SPos, 0.0), (LCut, 0.0), (LPos, 0.0)]);
@@ -211,6 +214,7 @@ const SYNTH_BASE: &[(P, f64)] = &[
     (P::Vol, 0.8),
     (P::Rev, 0.2),
     (P::Tune, 440.0),
+    (P::Lvl, 1.0),
 ];
 
 /// The default patch: the base values plus the modulation defaults.

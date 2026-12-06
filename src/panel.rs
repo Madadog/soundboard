@@ -105,7 +105,7 @@ impl App {
         }
         self.synth[key] = v;
         self.params_dirty = true;
-        if key != P::Vol && key != P::Rev {
+        if !matches!(key, P::Vol | P::Rev | P::Lvl) {
             self.modified = true;
         }
         self.save_soon();
@@ -117,6 +117,8 @@ impl App {
             if let Some(pr) = presets::preset(name) {
                 pr.apply_to(&mut p);
             }
+            // The part's level is its place in the mix: a new sound keeps it.
+            p[P::Lvl] = self.synth[P::Lvl];
             p
         };
         self.preset = name.to_string();
@@ -324,6 +326,11 @@ impl App {
         }
         y += ph;
 
+        // parts
+        let sh = if compact { 34.0 } else { 40.0 };
+        self.part_strip(ui, Rect::from_min_size(pos2(rect.left() + 10.0, y), vec2(rect.width() - 20.0, sh)));
+        y += sh + if compact { 6.0 } else { 10.0 };
+
         // screen
         let sh = if compact { 40.0 } else { 76.0 };
         let scr = Rect::from_min_size(pos2(rect.left() + 10.0, y), vec2(rect.width() - 20.0, sh));
@@ -398,6 +405,126 @@ impl App {
                 let used = page.min_rect();
                 ui.allocate_space(vec2(ui.available_width(), used.height()));
             });
+    }
+
+    /// Whether part `i` sounds with the current split.
+    pub fn part_sounds(&self, i: usize) -> bool {
+        self.split.mode != SplitMode::Single || i == self.edit
+    }
+
+    /// Parts A and B side by side: each shows its sound, and picking one edits it. The badge is
+    /// lit while the part sounds.
+    fn part_strip(&mut self, ui: &mut Ui, r: Rect) {
+        let pal = self.pal;
+        let p = ui.painter().clone();
+        p.rect_filled(r, 8.0, pal.panel2);
+        let w = (r.width() - 9.0) / 2.0;
+        let parts = self.parts();
+        let mut pick = None;
+        for (i, part) in parts.iter().enumerate() {
+            let b = Rect::from_min_size(pos2(r.left() + 3.0 + i as f32 * (w + 3.0), r.top() + 3.0), vec2(w, r.height() - 6.0));
+            let name = ["A", "B"][i];
+            let resp = ui.interact(b, Id::unique(("part", i)), Sense::click()).on_hover_text(format!("Edit part {name}"));
+            let sel = self.edit == i;
+            if sel {
+                p.rect_filled(b.translate(vec2(0.0, 1.0)), 6.0, alpha(Color32::BLACK, 0.12));
+                p.rect_filled(b, 6.0, pal.panel);
+            } else if resp.hovered() {
+                p.rect_filled(b, 6.0, alpha(pal.ink, 0.05));
+            }
+            let col = if i == 0 { pal.glow } else { pal.part_b };
+            let side = (b.height() - 10.0).min(22.0);
+            let badge = Rect::from_min_size(pos2(b.left() + 6.0, b.center().y - side / 2.0), vec2(side, side));
+            if self.part_sounds(i) {
+                p.rect_filled(badge, 4.0, col);
+                p.text(badge.center(), Align2::CENTER_CENTER, name, theme::mono(13.0), pal.on_accent);
+            } else {
+                p.rect_stroke(badge, 4.0, Stroke::new(1.5, alpha(col, 0.7)), StrokeKind::Inside);
+                p.text(badge.center(), Align2::CENTER_CENTER, name, theme::mono(13.0), col);
+            }
+            let text = format!("{}{}", part.preset, if part.modified { " *" } else { "" });
+            let maxw = b.right() - 6.0 - (badge.right() + 7.0);
+            let ink = if sel { pal.ink } else { pal.ink2 };
+            let font = theme::ui(13.0);
+            let mut t = text.clone();
+            let mut g = p.layout_no_wrap(t.clone(), font.clone(), ink);
+            while g.size().x > maxw && t.chars().count() > 2 {
+                t.pop();
+                g = p.layout_no_wrap(format!("{}…", t.trim_end()), font.clone(), ink);
+            }
+            p.galley(pos2(badge.right() + 7.0, b.center().y - g.size().y / 2.0), g, ink);
+            if resp.clicked() {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            self.set_edit(i);
+        }
+    }
+
+    /// How the parts share the keyboard, and their levels.
+    fn parts_section(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let sp = self.split;
+        widgets::section(
+            ui,
+            &pal,
+            true,
+            |ui| widgets::heading(ui, &pal, "Parts"),
+            |ui| {
+                let items: Vec<(String, bool)> = SPLIT_MODES.iter().map(|(m, name)| (name.to_string(), *m == sp.mode)).collect();
+                if let Some(i) = widgets::chips(ui, &pal, &items) {
+                    self.set_split(Split { mode: SPLIT_MODES[i].0, ..sp });
+                }
+                let (lo, hi) = if sp.swap { ("B", "A") } else { ("A", "B") };
+                let explain = match sp.mode {
+                    SplitMode::Single => "Only the part you are editing plays. Pick A or B above to switch.".to_string(),
+                    SplitMode::Layer => "Every note plays both parts.".to_string(),
+                    SplitMode::Key => {
+                        let d = widgets::stepper(ui, &pal, "Split at", &note_name(sp.key), "", true);
+                        if d != 0 {
+                            self.set_split(Split { key: (sp.key + d).clamp(0, 127), ..sp });
+                        }
+                        format!("Notes below {} play {lo}; {} and above play {hi}.", note_name(sp.key), note_name(sp.key))
+                    }
+                    SplitMode::Row => {
+                        let d = widgets::stepper(ui, &pal, "Split at row", &(sp.row + 1).to_string(), "", true);
+                        if d != 0 {
+                            self.set_split(Split { row: (sp.row + d).clamp(SPLIT_ROWS.0, SPLIT_ROWS.1), ..sp });
+                        }
+                        format!(
+                            "Rows below row {} play {lo}; it and the rows above play {hi}. Rows count from the bottom; the computer keyboard’s two rows are rows 1 and 2.",
+                            sp.row + 1
+                        )
+                    }
+                    SplitMode::Col => {
+                        let d = widgets::stepper(ui, &pal, "Split at column", &(sp.col + 1).to_string(), "", true);
+                        if d != 0 {
+                            self.set_split(Split { col: (sp.col + d).clamp(SPLIT_COLS.0, SPLIT_COLS.1), ..sp });
+                        }
+                        format!(
+                            "Columns left of column {} play {lo}; it and the columns to its right play {hi}. On a piano, columns are white keys; a black key goes with the white key to its right.",
+                            sp.col + 1
+                        )
+                    }
+                };
+                if matches!(sp.mode, SplitMode::Key | SplitMode::Row | SplitMode::Col) && widgets::toggle(ui, &pal, "Swap sides", sp.swap, true) {
+                    self.set_split(Split { swap: !sp.swap, ..sp });
+                }
+                let spec = spec_of(P::Lvl);
+                for i in 0..2 {
+                    let col = if i == 0 { pal.glow } else { pal.part_b };
+                    let v = self.part_patch(i)[P::Lvl];
+                    let label = ["A level", "B level"][i];
+                    if let Some(nv) = widgets::slider_row(ui, &pal, Id::unique(("part-lvl", i)), label, &spec, v, col, &|x| (spec.fmt)(x)) {
+                        self.part_patch_mut(i)[P::Lvl] = nv;
+                        self.params_dirty = true;
+                        self.save_soon();
+                    }
+                }
+                widgets::note(ui, &pal, &format!("{explain} Notes in the piano roll keep the part they were played or drawn with, unless the split decides it."));
+            },
+        );
     }
 
     fn draw_screen(&mut self, p: &egui::Painter, scr: Rect, compact: bool) {
@@ -651,7 +778,7 @@ impl App {
         widgets::section(
             ui,
             &pal,
-            true,
+            false,
             |ui| widgets::heading(ui, &pal, "Presets"),
             |ui| {
                 let list: Vec<&presets::Preset> = PRESETS.iter().filter(|p| p.synth == wt).collect();
@@ -755,6 +882,7 @@ impl App {
 
     fn wt_sound_page(&mut self, ui: &mut Ui) {
         let pal = self.pal;
+        self.parts_section(ui);
         self.presets_section(ui);
         self.osc_section(ui, 1);
         self.osc_section(ui, 2);
@@ -819,6 +947,7 @@ impl App {
             self.wt_sound_page(ui);
             return;
         }
+        self.parts_section(ui);
         self.presets_section(ui);
         widgets::section(ui, &pal, false, |ui| widgets::heading(ui, &pal, "Algorithm"), |ui| self.algo(ui));
         let mratio = fmt_ratio(self.synth[P::MCoarse], self.synth[P::MFine]);

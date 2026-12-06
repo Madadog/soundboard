@@ -24,7 +24,11 @@ pub enum KeyKind {
 pub struct Key {
     pub kind: KeyKind,
     pub note: i32,
+    /// Its row, counted from the bottom.
     pub row: usize,
+    /// Its column from the left: on a piano row the white key's index (a black key counts with
+    /// the white key to its right), on a grid or hex the column. For splits by column.
+    pub col: i32,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -190,10 +194,11 @@ impl Layout {
             oy: 0.0,
             pointy: true,
         };
-        let key = |kind, note, row, x: f32, y: f32, w: f32, h: f32| Key {
+        let key = |kind, note, row, col: i64, x: f32, y: f32, w: f32, h: f32| Key {
             kind,
             note,
             row,
+            col: col as i32,
             x,
             y,
             w,
@@ -236,7 +241,7 @@ impl Layout {
                     while (wi as f64) < xw + cols - 1e-9 {
                         row.whites.push(l.keys.len());
                         l.keys
-                            .push(key(KeyKind::White, white_note(wi), r, ((wi as f64 - xw) * ww as f64) as f32, keys_top, ww, keys_h));
+                            .push(key(KeyKind::White, white_note(wi), r, wi - first_wi, ((wi as f64 - xw) * ww as f64) as f32, keys_top, ww, keys_h));
                         wi += 1;
                     }
                     let mut wi = first_wi - 1;
@@ -247,7 +252,7 @@ impl Layout {
                             if !(left + BW <= xw + 1e-9 || left >= xw + cols - 1e-9) {
                                 row.blacks.push(l.keys.len());
                                 l.keys
-                                    .push(key(KeyKind::Black, wn + 1, r, ((left - xw) * ww as f64) as f32, keys_top, (BW * ww as f64) as f32, row.bh));
+                                    .push(key(KeyKind::Black, wn + 1, r, wi + 1 - first_wi, ((left - xw) * ww as f64) as f32, keys_top, (BW * ww as f64) as f32, row.bh));
                             }
                         }
                         wi += 1;
@@ -264,7 +269,7 @@ impl Layout {
                     for col in 0..c.cols {
                         let x = col as f32 * cw;
                         let y = h - (r as f32 + 1.0) * ch;
-                        l.keys.push(key(KeyKind::Pad, c.base + col * c.col_stride + r * c.row_stride, r as usize, x, y, cw, ch));
+                        l.keys.push(key(KeyKind::Pad, c.base + col * c.col_stride + r * c.row_stride, r as usize, col as i64, x, y, cw, ch));
                     }
                 }
             }
@@ -301,7 +306,7 @@ impl Layout {
                         let cy = oy + uy * sy;
                         let hw = (if pointy { S3 / 2.0 } else { 1.0 }) * sx;
                         let hh = (if pointy { 1.0 } else { S3 / 2.0 }) * sy;
-                        let mut kk = key(KeyKind::Hex, note, r as usize, cx - hw, cy - hh, 2.0 * hw, 2.0 * hh);
+                        let mut kk = key(KeyKind::Hex, note, r as usize, col as i64, cx - hw, cy - hh, 2.0 * hw, 2.0 * hh);
                         kk.ux = ux;
                         kk.uy = uy;
                         l.keys.push(kk);
@@ -488,6 +493,8 @@ pub fn pitch_at(segs: &[Seg], x: f32, share: f32) -> f64 {
 #[derive(Clone, Debug)]
 pub struct Vis {
     pub note: i32,
+    /// Which parts play it.
+    pub parts: u8,
     pub key: i64,
     pub lid: u64,
     pub t_on: f64,
@@ -500,6 +507,8 @@ pub struct Vis {
 pub struct Glow {
     pub g: f32,
     pub pressed: bool,
+    /// Only part B plays it: it glows in B's colour.
+    pub b: bool,
 }
 
 /* ---------------- fingers ---------------- */
@@ -641,6 +650,7 @@ impl App {
         self.vid_seq += 1;
         let vid = self.vid_seq;
         s.vid = vid;
+        let parts = self.route(k.note, Some(k.row as i32), Some(k.col));
         self.send(Msg::On {
             id: vid,
             n: k.note,
@@ -648,14 +658,16 @@ impl App {
             b,
             e: s.ex,
             direct: false,
+            parts,
         });
         if !self.arp.on {
-            self.rec_note_on(vid, k.note, vel, b, s.ex);
+            self.rec_note_on(vid, k.note, vel, b, s.ex, parts);
         }
         self.vis.insert(
             vid,
             Vis {
                 note: k.note,
+                parts,
                 key: k.i as i64,
                 lid: self.layout_id,
                 t_on: now(),
@@ -831,6 +843,10 @@ impl App {
         }
         self.vid_seq += 1;
         let vid = self.vid_seq;
+        // The Q row is the upper row; columns count white keys along both rows from Z.
+        let upper = off >= 12 && !matches!(key, egui::Key::Comma | egui::Key::L | egui::Key::Period | egui::Key::Semicolon | egui::Key::Slash);
+        let col = (white_pos(off) - white_pos(0)) as i32;
+        let parts = self.route(note, Some(upper as i32), Some(col));
         self.send(Msg::On {
             id: vid,
             n: note,
@@ -838,14 +854,16 @@ impl App {
             b: 0.0,
             e: 0.0,
             direct: false,
+            parts,
         });
         if !self.arp.on {
-            self.rec_note_on(vid, note, 0.8, 0.0, 0.0);
+            self.rec_note_on(vid, note, 0.8, 0.0, 0.0, parts);
         }
         self.vis.insert(
             vid,
             Vis {
                 note,
+                parts,
                 key: -1,
                 lid: self.layout_id,
                 t_on: now(),
@@ -889,8 +907,13 @@ impl App {
     }
 
     /* ---------------- glow ---------------- */
+    /// The glow of a note: its amp envelope, the louder part's where both play it.
     fn env_level(&self, v: &Vis, now: f64) -> f64 {
-        let s = &self.synth;
+        crate::engine::parts_of(v.parts).map(|i| self.part_env(i, v, now)).fold(0.0, f64::max)
+    }
+
+    fn part_env(&self, part: usize, v: &Vis, now: f64) -> f64 {
+        let s = self.part_patch(part);
         let [ka, kd, ks, kr] = crate::presets::amp_env(s);
         let a = s[ka].max(0.0005);
         let d = s[kd].max(0.001);
@@ -943,20 +966,21 @@ impl App {
         }
         for k in &self.layout.keys {
             let Some(arr) = by_note.get(&k.note) else { continue };
-            let (mut g, mut pressed) = (0f32, false);
+            let (mut g, mut pressed, mut b) = (0f32, false, false);
             for id in arr {
                 let v = &self.vis[id];
                 let direct = v.key == k.i as i64 && v.lid == self.layout_id;
                 let gg = if direct { v.g } else { v.g * if v.key < 0 { 0.85 } else { 0.42 } };
                 if gg > g {
                     g = gg;
+                    b = v.parts == crate::engine::PART_B;
                 }
                 if direct && v.t_off.is_none() {
                     pressed = true;
                 }
             }
             if g > 0.003 || pressed {
-                out.insert(k.i, Glow { g, pressed });
+                out.insert(k.i, Glow { g, pressed, b });
             }
         }
         out
@@ -964,10 +988,13 @@ impl App {
 
     /// Whether some glow is still changing (so another frame is needed).
     pub fn glow_animating(&self, now: f64) -> bool {
-        let [ka, kd, _, _] = crate::presets::amp_env(&self.synth);
-        let a = self.synth[ka].max(0.0005);
-        let d = self.synth[kd].max(0.001);
-        self.vis.values().any(|v| !v.held && (v.t_off.is_some() || now - v.t_on < a + d * 0.85))
+        let settle = |part: usize| {
+            let s = self.part_patch(part);
+            let [ka, kd, _, _] = crate::presets::amp_env(s);
+            s[ka].max(0.0005) + s[kd].max(0.001) * 0.85
+        };
+        let t = settle(0).max(settle(1));
+        self.vis.values().any(|v| !v.held && (v.t_off.is_some() || now - v.t_on < t))
     }
 
     /* ---------------- drawing ---------------- */
@@ -998,6 +1025,12 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether a split sends this key to part B: those keys are tinted in B's colour.
+    fn split_b(&self, k: &Key) -> bool {
+        matches!(self.split.mode, SplitMode::Key | SplitMode::Row | SplitMode::Col)
+            && self.route(k.note, Some(k.row as i32), Some(k.col)) == crate::engine::PART_B
     }
 
     fn label_for(&self, k: &Key) -> String {
@@ -1036,9 +1069,12 @@ impl App {
         ));
         let lip = if pressed { (h * 0.012).max(2.0) } else { (h * 0.03).max(4.0) };
         g.rect_filled(Rect::from_min_max(pos2(x, y + h - lip), rect.max), bottom_radius(r, w, lip.max(r)), pal.ivory_lip);
+        if self.split_b(k) {
+            g.rect_filled(rect, cr, alpha(pal.part_b, 0.13));
+        }
         if let Some(s) = s {
             if s.g > 0.0 {
-                g.rect_filled(rect, cr, alpha(pal.glow, s.g.min(1.0) * 0.82));
+                g.rect_filled(rect, cr, alpha(glow_col(pal, s), s.g.min(1.0) * 0.82));
             }
         }
         let t = self.label_for(k);
@@ -1088,9 +1124,12 @@ impl App {
         let face = Rect::from_min_size(pos2(fx, y), vec2(fw, fh));
         let pts = rounded_rect_points(face, [0.0, 0.0, r * 0.7, r * 0.7]);
         g.add(gradient_poly(&pts, face.top(), face.bottom(), pal.ebony_face2, pal.ebony_face));
+        if self.split_b(k) {
+            g.add(Shape::convex_polygon(pts.clone(), alpha(pal.part_b, 0.3), Stroke::NONE));
+        }
         if let Some(s) = s {
             if s.g > 0.0 {
-                g.add(Shape::convex_polygon(pts, alpha(pal.glow, s.g.min(1.0) * 0.88), Stroke::NONE));
+                g.add(Shape::convex_polygon(pts, alpha(glow_col(pal, s), s.g.min(1.0) * 0.88), Stroke::NONE));
             }
         }
         if self.kb.labels == Labels::All && (k.x + w).min(self.layout.w) - k.x.max(0.0) > w * 0.8 {
@@ -1142,10 +1181,14 @@ impl App {
             pal.pad_nat
         };
         g.add(Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
-        if lvl > 0.0 {
+        if self.split_b(k) && !k.off {
+            g.add(Shape::convex_polygon(pts.clone(), alpha(pal.part_b, 0.2), Stroke::NONE));
+        }
+        if let Some(s) = s.filter(|_| lvl > 0.0) {
             // A soft ring plus the fill reads as a glow.
-            g.add(Shape::closed_line(pts.clone(), Stroke::new(7.0, alpha(pal.glow, lvl * 0.3))));
-            g.add(Shape::convex_polygon(pts.clone(), alpha(pal.glow, lvl), Stroke::NONE));
+            let gc = glow_col(pal, s);
+            g.add(Shape::closed_line(pts.clone(), Stroke::new(7.0, alpha(gc, lvl * 0.3))));
+            g.add(Shape::convex_polygon(pts.clone(), alpha(gc, lvl), Stroke::NONE));
         }
         g.add(Shape::closed_line(pts, Stroke::new(1.0, pal.pad_edge)));
         let t = self.label_for(k);
@@ -1163,6 +1206,14 @@ impl App {
             };
             g.text(pos2(k.cx, k.cy) + o, Align2::CENTER_CENTER, t, theme::ui(fs), col);
         }
+    }
+}
+
+fn glow_col(pal: &theme::Pal, s: Glow) -> Color32 {
+    if s.b {
+        pal.part_b
+    } else {
+        pal.glow
     }
 }
 

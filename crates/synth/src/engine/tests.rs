@@ -21,6 +21,7 @@ fn on(id: NoteId, n: i32, v: f64) -> Msg {
         b: 0.0,
         e: 0.0,
         direct: false,
+        parts: PART_A,
     }
 }
 
@@ -32,7 +33,7 @@ struct Stats {
 
 fn run(p: &[(P, f64)], notes: &[i32], hold_s: f64, tail_s: f64, slide: bool) -> Stats {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(p)));
+    e.handle(Msg::Patch(0, patch(p)));
     let mut id = 1;
     for &n in notes {
         e.handle(on(id, n, 0.9));
@@ -158,7 +159,7 @@ fn near(f: f64, want: f64) -> bool {
 #[test]
 fn bend_is_per_voice_in_semitones() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&pure())));
+    e.handle(Msg::Patch(0, patch(&pure())));
     e.handle(on(1, 69, 0.9));
     let f0 = pitch_of(&mut e, 0.3, 0.05);
     e.handle(Msg::Bend(1, 12.0));
@@ -171,7 +172,7 @@ fn bend_is_per_voice_in_semitones() {
 #[test]
 fn legato_moves_pitch_without_restarting() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&pure())));
+    e.handle(Msg::Patch(0, patch(&pure())));
     e.handle(on(1, 60, 0.9));
     pitch_of(&mut e, 0.1, 0.05);
     let vi = e.voices.iter().position(|u| u.active).unwrap();
@@ -192,7 +193,7 @@ fn slide_is_per_voice_and_clamped() {
     let mut e = Engine::new(SR, 16);
     let mut p = pure();
     p.push((P::SPitch, 12.0));
-    e.handle(Msg::Patch(patch(&p)));
+    e.handle(Msg::Patch(0, patch(&p)));
     e.handle(on(1, 69, 0.9));
     e.handle(on(2, 57, 0.9));
     e.handle(Msg::Expr(1, 5.0));
@@ -225,7 +226,7 @@ impl Logged {
         self.log
             .iter()
             .filter_map(|(at, ev)| match ev {
-                Ev::NoteStart { id, n, nid } => Some((*at, *id, *n, *nid)),
+                Ev::NoteStart { id, n, nid, .. } => Some((*at, *id, *n, *nid)),
                 _ => None,
             })
             .collect()
@@ -256,7 +257,7 @@ fn arp(on: bool, swing: f64, latch: bool) -> Msg {
 #[test]
 fn arp_steps_on_the_grid() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(arp(true, 0.5, false));
     let mut lg = Logged::new();
     e.handle(on(1, 60, 0.8));
@@ -274,7 +275,7 @@ fn arp_steps_on_the_grid() {
 #[test]
 fn arp_swing_makes_long_short_pairs() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(arp(true, 0.66, false));
     let mut lg = Logged::new();
     e.handle(on(1, 60, 0.8));
@@ -288,7 +289,7 @@ fn arp_swing_makes_long_short_pairs() {
 #[test]
 fn arp_latch_plays_on_and_new_key_replaces() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(arp(true, 0.5, true));
     let mut lg = Logged::new();
     e.handle(on(1, 60, 0.8));
@@ -324,13 +325,14 @@ fn seq_note(id: u64, s: f64, d: f64, p: i32) -> SeqNote {
         v: 0.8,
         b: None,
         m: None,
+        parts: PART_A,
     }
 }
 
 #[test]
 fn sequencer_starts_in_block_and_loops() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(Msg::Tempo(120.0));
     let notes = vec![seq_note(1, 0.0, 0.5, 60), seq_note(2, 1.0, 0.5, 62), seq_note(3, 2.5, 0.5, 64), seq_note(4, 3.75, 0.25, 67)];
     e.handle(Msg::Seq {
@@ -359,7 +361,7 @@ fn sequencer_starts_in_block_and_loops() {
 #[test]
 fn sequencer_per_note_curves() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(Msg::Tempo(120.0));
     let mut n1 = seq_note(1, 0.0, 4.0, 60);
     n1.b = Some(vec![[0.0, 0.0], [4.0, 2.0]]);
@@ -384,7 +386,7 @@ fn sequencer_per_note_curves() {
 fn metronome_clicks_only_when_on() {
     let level = |on: bool| {
         let mut e = Engine::new(SR, 16);
-        e.handle(Msg::Patch(patch(&[(P::Rev, 0.0)])));
+        e.handle(Msg::Patch(0, patch(&[(P::Rev, 0.0)])));
         e.handle(Msg::Seq { notes: vec![], len: 4.0 });
         e.handle(Msg::Metro(on));
         e.handle(Msg::Play(0.0));
@@ -405,7 +407,7 @@ fn metronome_clicks_only_when_on() {
 #[test]
 fn arpeggio_lines_up_with_song_grid() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[])));
+    e.handle(Msg::Patch(0, patch(&[])));
     e.handle(Msg::Tempo(120.0));
     e.handle(arp(true, 0.5, false));
     e.handle(Msg::Seq { notes: vec![], len: 16.0 });
@@ -422,7 +424,7 @@ fn arpeggio_lines_up_with_song_grid() {
 #[test]
 fn reverb_tail_then_sleep_and_idle_cost() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[(P::Rev, 0.5), (P::CR, 0.2)])));
+    e.handle(Msg::Patch(0, patch(&[(P::Rev, 0.5), (P::CR, 0.2)])));
     e.handle(on(1, 60, 0.9));
     let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
     let (mut diff, mut tail_peak, mut zero_at) = (0f32, 0f32, -1i64);
@@ -455,7 +457,7 @@ fn reverb_tail_then_sleep_and_idle_cost() {
     assert!(us < 20.0, "{us} µs per idle block");
     // No reverb: identical channels and the reverb never wakes.
     let mut d = Engine::new(SR, 16);
-    d.handle(Msg::Patch(patch(&[(P::Rev, 0.0)])));
+    d.handle(Msg::Patch(0, patch(&[(P::Rev, 0.0)])));
     d.handle(on(1, 60, 0.9));
     let mut dd = 0f32;
     for _ in 0..200 {
@@ -470,7 +472,7 @@ fn reverb_tail_then_sleep_and_idle_cost() {
 #[test]
 fn limiter_and_volume() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&[
+    e.handle(Msg::Patch(0, patch(&[
         (P::Vol, 1.0),
         (P::Rev, 1.0),
         (P::CS, 1.0),
@@ -494,7 +496,7 @@ fn limiter_and_volume() {
     }
     assert!(!bad && pk <= 1.0, "peak {pk}");
     let mut v = Engine::new(SR, 16);
-    v.handle(Msg::Patch(patch(&[(P::Vol, 0.8), (P::Rev, 0.0)])));
+    v.handle(Msg::Patch(0, patch(&[(P::Vol, 0.8), (P::Rev, 0.0)])));
     v.handle(on(1, 57, 0.9));
     for _ in 0..60 {
         v.render(&mut l, &mut r);
@@ -506,7 +508,7 @@ fn limiter_and_volume() {
             before = before.max(x.abs());
         }
     }
-    v.handle(Msg::Params(vec![(P::Vol, 0.4)]));
+    v.handle(Msg::Params(0, vec![(P::Vol, 0.4)]));
     let (mut after, mut jump, prev) = (0f32, 0f32, l[127]);
     for b in 0..32 {
         v.render(&mut l, &mut r);
@@ -543,8 +545,8 @@ fn wt(extra: &[(P, f64)]) -> Vec<(P, f64)> {
 /// Render `secs` of one held note; returns left and right.
 fn render_note(p: &[(P, f64)], n: i32, secs: f64) -> (Vec<f32>, Vec<f32>) {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(p)));
-    assert!(e.wavetable() == (patch(p)[P::Synth] >= 0.5));
+    e.handle(Msg::Patch(0, patch(p)));
+    assert!(e.wavetable(0) == (patch(p)[P::Synth] >= 0.5));
     e.handle(on(1, n, 0.9));
     let blocks = (secs * SR / 128.0) as usize;
     let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
@@ -642,7 +644,7 @@ fn wavetable_every_table_mode_and_route_is_bounded() {
 #[ignore]
 fn wavetable_cost() {
     let mut e = Engine::new(SR, 16);
-    e.handle(Msg::Patch(patch(&wt(&[(P::W1Uni, 7.0), (P::W2Uni, 7.0), (P::W2Lvl, 0.5), (P::F2Mode, 3.0), (P::WSpread, 1.0)]))));
+    e.handle(Msg::Patch(0, patch(&wt(&[(P::W1Uni, 7.0), (P::W2Uni, 7.0), (P::W2Lvl, 0.5), (P::F2Mode, 3.0), (P::WSpread, 1.0)]))));
     for i in 0..16 {
         e.handle(on(i + 1, 40 + i as i32 * 3, 0.8));
     }
@@ -653,4 +655,82 @@ fn wavetable_cost() {
         e.render(&mut l, &mut r);
     }
     println!("16 voices x 14 unison copies, 1 s of audio in {:?}", t.elapsed());
+}
+
+fn peak_of(e: &mut Engine, blocks: usize) -> f64 {
+    let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
+    let mut peak = 0f64;
+    for _ in 0..blocks {
+        e.render(&mut l, &mut r);
+        for &x in l.iter().chain(&r) {
+            peak = peak.max(x.abs() as f64);
+        }
+    }
+    peak
+}
+
+fn on_parts(id: NoteId, n: i32, parts: u8) -> Msg {
+    Msg::On { id, n, v: 0.9, b: 0.0, e: 0.0, direct: false, parts }
+}
+
+#[test]
+fn parts_have_their_own_patches() {
+    // Part B silenced by its level: a note for B makes no sound, one for A does.
+    let mut e = Engine::new(SR, 16);
+    e.handle(Msg::Patch(0, patch(&[(P::Rev, 0.0)])));
+    e.handle(Msg::Patch(1, patch(&[(P::Rev, 0.0), (P::Lvl, 0.0)])));
+    e.handle(on_parts(1, 60, PART_B));
+    assert_eq!(e.voices.iter().filter(|v| v.active && v.part == 1).count(), 1);
+    assert!(peak_of(&mut e, 40) < 1e-6);
+    e.handle(on_parts(2, 64, PART_A));
+    assert!(peak_of(&mut e, 40) > 0.05);
+    // Parameters go to the part named.
+    e.handle(Msg::Params(1, vec![(P::MIndex, 3.0)]));
+    assert_eq!(e.p[1][P::MIndex], 3.0);
+    assert_ne!(e.p[0][P::MIndex], 3.0);
+    // Each part picks its own synth.
+    e.handle(Msg::Params(1, vec![(P::Synth, 1.0)]));
+    assert!(!e.wavetable(0) && e.wavetable(1));
+}
+
+#[test]
+fn layered_notes_play_both_parts_and_end_together() {
+    let mut e = Engine::new(SR, 16);
+    e.handle(Msg::Patch(0, patch(&[])));
+    e.handle(Msg::Patch(1, patch(&wt(&[]))));
+    e.handle(on_parts(7, 60, BOTH));
+    let parts: Vec<u8> = e.voices.iter().filter(|v| v.active && v.id == 7).map(|v| v.part).collect();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.contains(&0) && parts.contains(&1));
+    // Bend, slide and legato reach both voices.
+    e.handle(Msg::Bend(7, 1.0));
+    e.handle(Msg::Legato(7, 62));
+    assert!(e.voices.iter().filter(|v| v.id == 7).all(|v| v.bend_t == 1.0 && v.note == 62.0));
+    e.handle(Msg::Off(7));
+    assert!(e.voices.iter().filter(|v| v.id == 7).all(|v| !v.gate));
+    // A mask of 0 (from an old message) means part A.
+    e.handle(on_parts(8, 60, 0));
+    assert!(e.voices.iter().any(|v| v.active && v.id == 8 && v.part == 0));
+}
+
+#[test]
+fn arpeggio_and_sequencer_keep_note_parts() {
+    let mut e = Engine::new(SR, 16);
+    e.handle(Msg::Patch(0, patch(&[])));
+    e.handle(Msg::Patch(1, patch(&[])));
+    e.handle(Msg::Arp(ArpParams { on: true, ..Default::default() }));
+    e.handle(on_parts(1, 60, PART_B));
+    peak_of(&mut e, 4);
+    assert!(e.voices.iter().any(|v| v.active && v.gate && v.id < 0 && v.part == 1));
+    assert!(!e.voices.iter().any(|v| v.active && v.gate && v.id < 0 && v.part == 0));
+    e.handle(Msg::Arp(ArpParams::default()));
+    e.handle(Msg::Kill);
+
+    let mut n = seq_note(1, 0.0, 1.0, 60);
+    n.parts = BOTH;
+    e.handle(Msg::Seq { notes: vec![Arc::new(n)], len: 4.0 });
+    e.handle(Msg::Play(0.0));
+    peak_of(&mut e, 2);
+    let live: Vec<u8> = e.voices.iter().filter(|v| v.active && v.gate).map(|v| v.part).collect();
+    assert_eq!(live.len(), 2, "{live:?}");
 }

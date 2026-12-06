@@ -40,16 +40,18 @@ impl Writer {
 
     pub fn msg(&mut self, m: &Msg) {
         match m {
-            Msg::Params(pairs) => {
+            Msg::Params(part, pairs) => {
                 self.u8(0);
+                self.u8(*part);
                 self.u32(pairs.len() as u32);
                 for &(k, v) in pairs {
                     self.u32(k as u32);
                     self.f64(v);
                 }
             }
-            Msg::Patch(p) => {
+            Msg::Patch(part, p) => {
                 self.u8(1);
+                self.u8(*part);
                 for v in p.0 {
                     self.f64(v);
                 }
@@ -64,7 +66,7 @@ impl Writer {
                 self.f64(a.swing);
                 self.u8(a.latch as u8);
             }
-            Msg::On { id, n, v, b, e, direct } => {
+            Msg::On { id, n, v, b, e, direct, parts } => {
                 self.u8(3);
                 self.i64(*id);
                 self.i32(*n);
@@ -72,6 +74,7 @@ impl Writer {
                 self.f64(*b);
                 self.f64(*e);
                 self.u8(*direct as u8);
+                self.u8(*parts);
             }
             Msg::Off(id) => {
                 self.u8(4);
@@ -109,6 +112,7 @@ impl Writer {
                     self.f64(n.v);
                     self.curve(&n.b);
                     self.curve(&n.m);
+                    self.u8(n.parts);
                 }
                 self.f64(*len);
             }
@@ -126,10 +130,11 @@ impl Writer {
 
     pub fn ev(&mut self, e: &Ev) {
         match e {
-            Ev::NoteStart { id, n, nid } => {
+            Ev::NoteStart { id, n, nid, parts } => {
                 self.u8(0);
                 self.i64(*id);
                 self.i32(*n);
+                self.u8(*parts);
                 match nid {
                     Some(x) => {
                         self.u8(1);
@@ -223,20 +228,22 @@ impl<'a> Reader<'a> {
     pub fn msg(&mut self) -> Option<Msg> {
         Some(match self.u8()? {
             0 => {
+                let part = self.u8()?;
                 let n = self.u32()?;
                 let mut v = Vec::new();
                 for _ in 0..n {
                     let k = *P::ALL.get(self.u32()? as usize)?;
                     v.push((k, self.f64()?));
                 }
-                Msg::Params(v)
+                Msg::Params(part, v)
             }
             1 => {
+                let part = self.u8()?;
                 let mut p = [0.0; NPARAMS];
                 for x in p.iter_mut() {
                     *x = self.f64()?;
                 }
-                Msg::Patch(Patch(p))
+                Msg::Patch(part, Patch(p))
             }
             2 => Msg::Arp(ArpParams {
                 on: self.u8()? != 0,
@@ -254,6 +261,7 @@ impl<'a> Reader<'a> {
                 b: self.f64()?,
                 e: self.f64()?,
                 direct: self.u8()? != 0,
+                parts: self.u8()?,
             },
             4 => Msg::Off(self.i64()?),
             5 => Msg::Expr(self.i64()?, self.f64()?),
@@ -274,6 +282,7 @@ impl<'a> Reader<'a> {
                         v: self.f64()?,
                         b: self.curve()?,
                         m: self.curve()?,
+                        parts: self.u8()?,
                     }));
                 }
                 Msg::Seq { notes, len: self.f64()? }
@@ -290,6 +299,7 @@ impl<'a> Reader<'a> {
             0 => Ev::NoteStart {
                 id: self.i64()?,
                 n: self.i32()?,
+                parts: self.u8()?,
                 nid: if self.u8()? != 0 { Some(self.u64()?) } else { None },
             },
             1 => Ev::NoteEnd { id: self.i64()? },
@@ -336,12 +346,13 @@ mod tests {
             v: 0.8,
             b: Some(vec![[0.0, 0.0], [0.2, 1.5]]),
             m: None,
+            parts: 3,
         });
         let ms = vec![
-            Msg::Params(vec![(P::MIndex, 2.5), (P::Rev, 0.1)]),
-            Msg::Patch(patch_for("E-Piano")),
+            Msg::Params(1, vec![(P::MIndex, 2.5), (P::Rev, 0.1)]),
+            Msg::Patch(0, patch_for("E-Piano")),
             Msg::Arp(ArpParams { on: true, pat: 2, div: 3.0, oct: 2, gate: 0.4, swing: 0.6, latch: true }),
-            Msg::On { id: -5, n: 60, v: 0.7, b: 0.1, e: -0.3, direct: true },
+            Msg::On { id: -5, n: 60, v: 0.7, b: 0.1, e: -0.3, direct: true, parts: 2 },
             Msg::Off(9),
             Msg::Expr(3, 0.5),
             Msg::Bend(3, -2.0),
@@ -364,8 +375,8 @@ mod tests {
         assert_eq!(n, ms.len() - 1);
 
         let es = vec![
-            Ev::NoteStart { id: 4, n: 61, nid: Some(12) },
-            Ev::NoteStart { id: -4, n: 61, nid: None },
+            Ev::NoteStart { id: 4, n: 61, nid: Some(12), parts: 3 },
+            Ev::NoteStart { id: -4, n: 61, nid: None, parts: 1 },
             Ev::NoteEnd { id: 4 },
             Ev::Pos(3.25),
             Ev::Voices(5),

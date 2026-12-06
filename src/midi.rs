@@ -317,6 +317,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
             v: (o.vel as f64 / 127.0).clamp(0.05, 1.0),
             b: simplify_curve(&o.bend, d, 0.02),
             m: simplify_curve(&o.slide, d, 0.01),
+            parts: crate::engine::PART_A,
         });
     };
     for e in &evs {
@@ -468,7 +469,7 @@ mod tests {
 
     #[test]
     fn long_files_are_cut_to_sixteen_bars() {
-        let notes = (0..80).map(|i| Note { id: i, s: i as f64, d: 1.0, p: 60, v: 0.8, b: None, m: None }).collect();
+        let notes = (0..80).map(|i| Note { id: i, s: i as f64, d: 1.0, p: 60, v: 0.8, b: None, m: None, parts: crate::engine::PART_A }).collect();
         let mut s = song(notes);
         s.bars = 16;
         let im = import(&export(&s)).unwrap();

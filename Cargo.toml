@@ -1,6 +1,6 @@
 [package]
 name = "two-op-fm-keys"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A two-operator FM synth on a multitouch keyboard, with a piano roll. Desktop and web."
 license = "GPL-3.0-or-later"

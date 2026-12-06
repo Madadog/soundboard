@@ -25,6 +25,15 @@ as an Android app and in the browser (WebAssembly).
     envelope for cutoff and wavetable position.
   - Both have an LFO (five shapes, delay, key sync) and route the finger slide and LFO to their
     own destinations. There are presets for each, an algorithmic reverb and a peak limiter.
+- **Parts A and B:** two sounds at once, each with its own synth, preset and level. The A/B
+  strip under the panel header picks the part the controls edit; its badge is lit while the
+  part sounds. The Parts section at the top of the Sound page sets how they share the keyboard:
+  *Single* (only the edited part plays), *Layer* (every note plays both), or a split by *Key*
+  (a split note), by *Row* (lower rows play A, upper rows B) or by *Column* (left A, right B),
+  with a swap toggle. Keys on B's side of a split are tinted in B's colour, and sounding notes
+  glow in their part's colour. Volume, reverb and tuning are shared. Notes in the roll remember
+  the part they were recorded or drawn with, which Row and Column splits play them on; the
+  other modes route them as they would a key. The roll shows notes that play B in B's colour.
 - **Arpeggiator:** up, down, up-down, random and as-played patterns, octaves, gate, swing and
   latch, locked to the song tempo and grid.
 - **Piano roll:** two-finger pan and pinch zoom (time and pitch separately), one-finger
@@ -128,10 +137,11 @@ cargo test --release --workspace
 ```
 
 The engine tests render audio offline and check presets, the LFO, bends and legato, the
-arpeggiator and sequencer timing, the metronome, the reverb's sleep and cost, the limiter, and
-the wavetable synth's filters, stereo unison and band-limiting. Other tests cover the
+arpeggiator and sequencer timing, the metronome, the reverb's sleep and cost, the limiter, the
+wavetable synth's filters, stereo unison and band-limiting, and the two parts (separate
+patches, layering, and parts kept through the arpeggiator and sequencer). Other tests cover the
 wavetables, the message codec, keyboard geometry and pitch, saved-state loading, MIDI round
-trips and imports, and the piano roll's curve recording and editing.
+trips and imports, the piano roll's curve recording and editing, older saves loading as part A, and split routing.
 
 ## Fonts
 
